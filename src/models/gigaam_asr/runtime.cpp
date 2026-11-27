@@ -11,6 +11,8 @@
 
 #include <ggml-alloc.h>
 
+#include <algorithm>
+#include <cstdlib>
 #include <numeric>
 #include <stdexcept>
 
@@ -180,7 +182,29 @@ struct GigaAMRuntime::Impl {
         return result;
     }
 
+    // RNN-T decoder: thousands of tiny predictor/joint graphs; with all threads each one pays an OpenMP barrier
+    // on every core. The CPU plan captures the thread count at creation, so build the decoder plans on a few
+    // threads and restore the session count for the encoder. GIGAAM_ASR_DECODER_THREADS overrides (0 = session).
+    int decoder_threads() const {
+        const int session = std::max(1, execution.config().threads);
+        int threads = std::min(4, session);
+        if (const char * env = std::getenv("GIGAAM_ASR_DECODER_THREADS")) {
+            const int value = std::atoi(env);
+            threads = value > 0 ? std::min(value, session) : session;
+        }
+        return threads;
+    }
+
     void build_decoder() {
+        const int session_threads = std::max(1, execution.config().threads);
+        const int threads = decoder_threads();
+        debug::timing_log_scalar("gigaam_asr.decoder_threads", static_cast<int64_t>(threads));
+        core::set_backend_threads(execution.backend(), threads);
+        build_decoder_graphs();
+        core::set_backend_threads(execution.backend(), session_threads);
+    }
+
+    void build_decoder_graphs() {
         const auto hidden_size = assets.predictor_hidden;
         predictor = std::make_unique<Graph>(execution, 512, "gigaam_asr.predictor");
         auto ctx = predictor->build_context();
