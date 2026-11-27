@@ -1,3 +1,59 @@
+# amx-community/audio.cpp — a CPU-first fork for Intel AMX
+
+This is a fork of [0xShug0/audio.cpp](https://github.com/0xShug0/audio.cpp) tuned for **CPU-only inference on Intel Xeon
+with AMX** (Advanced Matrix Extensions: Sapphire Rapids and newer). We run it in production on an
+**Intel Xeon Gold 5412U (Sapphire Rapids, 24 cores, AMX-INT8/BF16) with 256 GB DDR5 and no GPU** — speech recognition
+and TTS for a personal voice assistant.
+
+- **Default branch `amx`** = upstream + a short, linear series of patches; `main` mirrors upstream.
+- **Every AMX path is opt-in** through an environment variable; without them the build behaves as upstream.
+- The upstream README follows below unchanged.
+
+## What the fork adds
+
+| Change | How to enable | What it does |
+|---|---|---|
+| AMX weight buffer | `AUDIOCPP_AMX_STORES=<store>[,<store>…]` or `all` | Q8_0 matrices of the named weight stores go to ggml's AMX buffer type, so their MUL_MATs run on AMX-INT8 tiles |
+| AMX flash attention | `GGML_FA_AMX=1` | Q·Kᵀ and softmax·V of the tiled CPU flash attention on AMX-BF16 tiles |
+| RoPE memo | `GGML_ROPE_MEMO=1` | caches RoPE sin/cos rows that DiT models recompute in every layer and step |
+| AMX Conv1d for HiFT | `AUDIOCPP_HIFT_AMX=1` | stride-1 Conv1d of the HiFT vocoder on AMX-BF16 tiles, no im2col |
+| **GigaAM-v4** | family `gigaam_asr`, session option `gigaam_asr.head=e2e\|raw` | port of [ai-sage/GigaAM-v4](https://huggingface.co/ai-sage/GigaAM-v4) (Zapformer encoder, Russian + English, MIT); not in upstream yet |
+| RNN-T decoder threads | `GIGAAM_ASR_DECODER_THREADS=<n>` (default `min(4, threads)`) | tiny decoder graphs stop paying an OpenMP barrier on every core |
+| Plain Whisper | family `crisperwhisper` with an `openai/whisper-*` checkpoint | runs plain Whisper (e.g. large-v3-turbo) without CrisperWhisper mode tokens |
+
+## Numbers (Xeon Gold 5412U, 24 threads, recognition time without model load)
+
+| GigaAM | 50 min Russian talk | 97 min Russian podcast |
+|---|---|---|
+| v3, Q8_0 + AMX | 20.5 s (147× real time) | 39.9 s (146×) |
+| **v4, Q8_0 + AMX** | **19.1 s (158×)** | **36.9 s (159×)** |
+| v4, F16, no AMX | 29.0 s (103×) | 56.9 s (102×) |
+
+- GigaAM-v4 parity: with F16 weights the text matches the PyTorch reference (`modeling_gigaam.py`, `ai-sage/GigaAM-v4@rnnt`)
+  byte for byte on 134 of 134 chunks of the 50-minute recording and on 260 of 262 chunks of the 97-minute one (the other two
+  differ in punctuation only); Q8_0 changes 0.3–0.5 % of the words.
+- CosyVoice3 (one Russian sentence, 16 threads): 10.5–15.2 s with the AMX paths on, 28.2–31.8 s with them off; the output is
+  deterministic and byte-identical to the same patches on an older upstream.
+
+## Build
+
+```bash
+cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release -DENGINE_ENABLE_NATIVE_CPU=ON
+cmake --build build --target audiocpp_cli audiocpp_server
+AUDIOCPP_AMX_STORES=all GGML_FA_AMX=1 ./build/bin/audiocpp_server --config server.json
+```
+
+## How this was made
+
+Built with [Claude Code](https://claude.com/claude-code) (Claude Opus 5.5). I don't review the C++ line by line; I trust
+measurements: outputs are checked against reference implementations and every change goes through parity and speed runs
+on real audio. I use this daily for my own voice assistant. Issues and pull requests are welcome; changes that are useful
+beyond AMX are offered upstream.
+
+Upstream license: Apache-2.0 (see `LICENSE`). Files changed by the fork carry `fork patch:` comments.
+
+---
+
 # audio.cpp
 <a href="https://trendshift.io/repositories/64983?utm_source=repository-badge&amp;utm_medium=badge&amp;utm_campaign=badge-repository-64983" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/repositories/64983" alt="0xShug0%2Faudio.cpp | Trendshift" width="250" height="55"/></a>
 [![0xShug0/audio.cpp | Trendshift](https://trendshift.io/api/badge/trendshift/repositories/64983/daily?language=C%2B%2B)](https://trendshift.io/repositories/64983?utm_source=trendshift-badge&utm_medium=badge&utm_campaign=badge-trendshift-64983)
