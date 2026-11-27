@@ -82,8 +82,36 @@ std::vector<int32_t> CrisperWhisperAssets::prompt(
         throw std::runtime_error("CrisperWhisper transcription_mode must be verbatim, intended or verbatimize");
     }
     std::string text;
-    for (int i = 1; i <= 5; ++i) {
+    // fork patch: a plain Whisper checkpoint (e.g. openai/whisper-large-v3-turbo) has no CrisperWhisper mode tokens;
+    // feeding "[verbatim_1]..." to it as text would prepend garbage to the decoder prompt, so skip them there
+    const bool has_mode_tokens = tokenizer->find_token_id("[verbatim_1]").has_value();
+    for (int i = 1; has_mode_tokens && i <= 5; ++i) {
         text += "[" + (mode == "verbatimize" ? std::string("verbatim") : mode) + "_" + std::to_string(i) + "]";
+    }
+    if (!has_mode_tokens) {
+        // plain Whisper: previous-window text goes after <|startofprev|>, the way the original decoder was trained
+        if (mode == "verbatimize") {
+            throw std::runtime_error("verbatimize needs a CrisperWhisper checkpoint");
+        }
+        std::vector<int32_t> plain;
+        if (!context.empty()) {
+            const auto prev = tokenizer->find_token_id("<|startofprev|>");
+            if (!prev) {
+                throw std::runtime_error("Whisper tokenizer does not contain <|startofprev|>");
+            }
+            plain.push_back(*prev);
+            const auto ctx = tokenizer->encode(" " + context, false);
+            plain.insert(plain.end(), ctx.begin(), ctx.end());
+        }
+        for (const auto & token : {std::string("<|startoftranscript|>"), "<|" + language + "|>",
+                                  std::string("<|transcribe|>"), std::string("<|notimestamps|>")}) {
+            const auto id = tokenizer->find_token_id(token);
+            if (!id) {
+                throw std::runtime_error("Whisper tokenizer does not contain " + token);
+            }
+            plain.push_back(*id);
+        }
+        return plain;
     }
     if (mode == "verbatimize") {
         text += " <vtx> " + transcript + " <evtx>";
