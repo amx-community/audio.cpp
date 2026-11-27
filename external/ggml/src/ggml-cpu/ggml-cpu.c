@@ -3113,6 +3113,15 @@ struct ggml_cplan ggml_graph_plan(
                         size_t decode   = sizeof(float)*(neq2*n_chunks*(2+DV) + n_tasks*(DK + 2*DV));
 
                         cur += MAX(prefill, decode);
+
+                        // fork patch: AMX-BF16 flash-attention scratch at the end of the work buffer, per thread
+                        // (same formula as fa_amx::thread_bytes in fa-amx.h)
+                        {
+                            const size_t nkv = (size_t) node->src[1]->ne[1];
+                            const size_t D   = (size_t) MAX(DK, DV);
+                            const size_t raw = 2*(64*DK + 64*64 + ((nkv + 63) & ~(size_t)63)*(DK + DV)) + 6*D;
+                            cur += n_tasks*(((raw + 63) & ~(size_t)63) + 64);
+                        }
                     } break;
                 case GGML_OP_FLASH_ATTN_BACK:
                     {
