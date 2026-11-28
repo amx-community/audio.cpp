@@ -110,6 +110,9 @@ public:
                 result_.text_output->text += word.text;
             }
         }
+        debug::timing_log_scalar("crisperwhisper.encoder_ms", encoder_ms_);
+        debug::timing_log_scalar("crisperwhisper.decoder_ms", decoder_ms_);
+        debug::timing_log_scalar("crisperwhisper.decoder_steps", decoder_steps_);
         debug::timing_log_scalar("session.wall_ms", debug::elapsed_ms(start_time_));
         auto result = std::move(result_);
         reset();
@@ -123,11 +126,16 @@ public:
         words_.clear();
         publisher_.reset();
         result_ = {};
+        encoder_ms_ = decoder_ms_ = 0.0;
+        decoder_steps_ = 0;
     }
 
 private:
     void detect_language(const std::vector<float> & samples) {
         const auto scores = runtime_->detect_language(samples);
+        encoder_ms_ += scores.encoder_ms;
+        decoder_ms_ += scores.decoder_ms;
+        ++decoder_steps_;
         language_ = scores.ranked.front().first;
         std::string top;
         for (size_t i = 0; i < std::min<size_t>(5, scores.ranked.size()); ++i) {
@@ -290,9 +298,15 @@ private:
         if (single_window_) {
             result_.text_output->text = io::trim_ascii_whitespace(assets_->decode_text(decoded.tokens));
         }
+        encoder_ms_ += decoded.encoder_ms;
+        decoder_ms_ += decoded.decoder_ms;
+        decoder_steps_ += decoded.decoder_steps;
+        std::ostringstream timing;
+        timing << std::fixed << std::setprecision(1) << " encoder_ms=" << decoded.encoder_ms
+               << " decoder_ms=" << decoded.decoder_ms << " decoder_steps=" << decoded.decoder_steps;
         trace(debug::LogLevel::Info, "crisperwhisper", "window=" + std::to_string(next_chunk_) +
             " tokens=" + std::to_string(decoded.tokens.size()) + " committed_words=" + std::to_string(keep) +
-            " eos=" + (decoded.reached_eos ? "true" : "false") +
+            " eos=" + (decoded.reached_eos ? "true" : "false") + timing.str() +
             (seek_ ? " start_sec=" + seconds(span.copy_start_sample) +
                 " next_sec=" + (next_start ? seconds(*next_start) : std::string("end")) : std::string()));
         if (next_start) {
@@ -330,6 +344,8 @@ private:
     size_t next_chunk_ = 0;
     bool started_ = false;
     bool return_timestamps_ = false;
+    double encoder_ms_ = 0.0, decoder_ms_ = 0.0;
+    int64_t decoder_steps_ = 0;
     std::chrono::steady_clock::time_point start_time_;
 };
 
