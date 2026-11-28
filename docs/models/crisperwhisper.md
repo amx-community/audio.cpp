@@ -15,7 +15,7 @@ license. See the checkpoint's license before using or redistributing them.
 | Modes | ASR: `offline`, `streaming`; alignment: `offline` |
 | Output | Transcript and optional word timestamps |
 | Long-form audio | Overlapping continuation windows, up to 30 seconds each |
-| Languages | Explicit Whisper language codes; English by default |
+| Languages | Whisper language codes, or automatic detection (default) |
 
 The BF16 and Q8_0 GGUF packages contain the tokenizer and configuration. Use
 `crisperwhisper-2-large-q8_0.gguf` for the smaller package; no external tokenizer
@@ -33,7 +33,16 @@ audiocpp_cli --task asr --family crisperwhisper \
 
 Use `transcription_mode=intended` for cleaned transcription, including normalized
 numbers. The default `verbatim` mode preserves disfluencies and vocal events.
-Language is supplied explicitly; it is not automatically detected.
+Without `language`, or with `language=auto`, the spoken language is detected once
+per request: one decoder step after `<|startoftranscript|>` on the first window
+(the first 30 seconds), taking the most likely language token, as
+`detect_language` does in openai/whisper. Every window of the request is then
+transcribed in that language, and the detected code is returned in the
+transcript `language` field. The log line `detected_language=` shows the
+probability and the runner-up languages. Detection reuses the encoder pass of
+the first window, so it costs a single decoder step. An explicit code skips
+detection and decodes exactly as before. A recording that switches language
+mid-way keeps the first window's language; send such parts as separate requests.
 
 To restore disfluencies in a known clean transcript, use
 `--request-option transcription_mode=verbatimize --text "Your clean transcript"`.
@@ -107,7 +116,7 @@ live microphone chunks. See [usage](../usage.md) for server options.
 
 | Option | Default | Meaning |
 |---|---|---|
-| `language` | `en` | Whisper language code, such as `de`, `fr`, `es`, or `ja`. |
+| `language` | `auto` | Whisper language code, such as `de`, `fr`, `es`, or `ja`; `auto` detects it from the first window. |
 | `transcription_mode` | `verbatim` | `verbatim`, `intended`, or `verbatimize` with a clean transcript supplied through `--text`. |
 | `return_timestamps` | `false` | Return word timestamps. |
 | `max_tokens` | `256` | Maximum generated tokens per window, up to 439 and limited by remaining decoder context. |
