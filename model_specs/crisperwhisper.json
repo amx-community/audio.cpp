@@ -224,6 +224,17 @@
         ],
         "description": "Encoder self-attention lowering: explicit matmul + softmax, or ggml flash attention (with GGML_FA_AMX=1 on AMX CPUs, BF16 tiles).",
         "default": "explicit"
+      },
+      {
+        "name": "encoder_gelu",
+        "required": false,
+        "type": "enum",
+        "values": [
+          "exact",
+          "approx_erf"
+        ],
+        "description": "Encoder GELU: exact erf, or the vectorized CPU erf kernel (faster, last bits can differ).",
+        "default": "exact"
       }
     ],
     "load": []

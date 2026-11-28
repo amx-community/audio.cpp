@@ -154,7 +154,7 @@ struct CrisperWhisperEncoderDecoderRuntime::Graphs {
     runtime::BoundedStaticKVDecodeCursor cursor;
 
     Graphs(const CrisperWhisperAssets & a, const CrisperWhisperWeights & w, core::ExecutionContext & execution,
-        bool encoder_flash_attention)
+        const CrisperWhisperRuntimeOptions & options)
         : execution(execution), encoder(execution), decoder(execution) {
         state.reset(ggml_init({4 * 1024 * 1024, nullptr, true}));
         if (!state) {
@@ -189,7 +189,8 @@ struct CrisperWhisperEncoderDecoderRuntime::Graphs {
         ctx.module_instance_name = "crisperwhisper.encoder";
         ggml_set_input(features.tensor);
         auto encoder_config = a.encoder;
-        encoder_config.use_flash_attention = encoder_flash_attention;
+        encoder_config.use_flash_attention = options.encoder_flash_attention;
+        encoder_config.gelu = options.encoder_gelu;
         auto encoded = modules::WhisperEmbeddingModule(encoder_config).build(ctx, features, w.encoder);
         modules::AttentionConfig cross_config{d, h, true};
         cross_config.use_packed_kv = true;
@@ -255,8 +256,8 @@ struct CrisperWhisperEncoderDecoderRuntime::Graphs {
 
 CrisperWhisperEncoderDecoderRuntime::CrisperWhisperEncoderDecoderRuntime(
     const CrisperWhisperAssets & assets, const CrisperWhisperWeights & weights, core::ExecutionContext & execution,
-    bool encoder_flash_attention)
-    : assets_(assets), weights_(weights), execution_(execution), encoder_flash_attention_(encoder_flash_attention),
+    CrisperWhisperRuntimeOptions options)
+    : assets_(assets), weights_(weights), execution_(execution), options_(options),
       frontend_({16000, 400, 160, assets.encoder.n_mels, audio::STFTFamily::Kokoro}) {}
 
 CrisperWhisperEncoderDecoderRuntime::~CrisperWhisperEncoderDecoderRuntime() = default;
@@ -267,7 +268,7 @@ void CrisperWhisperEncoderDecoderRuntime::encode(const std::vector<float> & samp
         throw std::runtime_error("CrisperWhisper encoder input must be non-empty and at most 30 seconds");
     }
     if (!graphs_) {
-        graphs_ = std::make_unique<Graphs>(assets_, weights_, execution_, encoder_flash_attention_);
+        graphs_ = std::make_unique<Graphs>(assets_, weights_, execution_, options_);
     }
     if (encoded_ && samples == encoded_samples_) {
         return;

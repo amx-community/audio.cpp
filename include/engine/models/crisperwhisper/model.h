@@ -77,11 +77,17 @@ std::shared_ptr<const CrisperWhisperAssets> load_assets(const std::filesystem::p
 std::unique_ptr<CrisperWhisperWeights> load_weights(
     const CrisperWhisperAssets & assets, core::ExecutionContext & execution, assets::TensorStorageType type);
 
+// Encoder lowering choices (session options crisperwhisper.encoder_attention / crisperwhisper.encoder_gelu).
+struct CrisperWhisperRuntimeOptions {
+    bool encoder_flash_attention = false;
+    modules::GeluApproximation encoder_gelu = modules::GeluApproximation::ExactErf;
+};
+
 class CrisperWhisperEncoderDecoderRuntime {
 public:
     CrisperWhisperEncoderDecoderRuntime(const CrisperWhisperAssets & assets,
         const CrisperWhisperWeights & weights, core::ExecutionContext & execution,
-        bool encoder_flash_attention = false);
+        CrisperWhisperRuntimeOptions options = {});
     ~CrisperWhisperEncoderDecoderRuntime();
     CrisperWhisperDecodeResult transcribe(const std::vector<float> & samples,
         const std::vector<int32_t> & prompt, int64_t max_tokens,
@@ -97,7 +103,7 @@ private:
     const CrisperWhisperAssets & assets_;
     const CrisperWhisperWeights & weights_;
     core::ExecutionContext & execution_;
-    bool encoder_flash_attention_ = false;
+    CrisperWhisperRuntimeOptions options_;
     audio::WhisperLogMelExtractor frontend_;
     std::unique_ptr<Graphs> graphs_;
     std::vector<float> encoded_samples_;
