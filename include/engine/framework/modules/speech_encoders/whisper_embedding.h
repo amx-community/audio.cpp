@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/framework/core/module.h"
+#include "engine/framework/modules/activation_modules.h"
 #include "engine/framework/modules/feed_forward_modules.h"
 #include "engine/framework/modules/conv_modules.h"
 #include "engine/framework/modules/linear_module.h"
@@ -18,6 +19,10 @@ struct WhisperEmbeddingConfig {
     int64_t n_audio_head = 0;
     int64_t n_audio_layer = 0;
     float layer_norm_eps = 1.0e-5F;
+    // Self-attention through ggml_flash_attn_ext (no [heads, T, T] score tensor) instead of matmul + softmax.
+    bool use_flash_attention = false;
+    // GELU of the two convolutions and the MLPs. ApproxErf is the vectorized CPU kernel (last bits can differ).
+    GeluApproximation gelu = GeluApproximation::ExactErf;
 };
 
 struct WhisperAttentionWeights {
