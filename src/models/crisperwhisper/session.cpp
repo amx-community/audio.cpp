@@ -39,9 +39,18 @@ public:
         if (encoder_attention != "explicit" && encoder_attention != "flash") {
             throw std::runtime_error("CrisperWhisper encoder_attention must be explicit or flash");
         }
+        const auto encoder_gelu =
+            runtime::find_option(options.options, {"crisperwhisper.encoder_gelu"}).value_or("exact");
+        if (encoder_gelu != "exact" && encoder_gelu != "approx_erf") {
+            throw std::runtime_error("CrisperWhisper encoder_gelu must be exact or approx_erf");
+        }
+        CrisperWhisperRuntimeOptions runtime_options;
+        runtime_options.encoder_flash_attention = encoder_attention == "flash";
+        runtime_options.encoder_gelu = encoder_gelu == "approx_erf" ?
+            modules::GeluApproximation::ApproxErf : modules::GeluApproximation::ExactErf;
         weights_ = load_weights(*assets_, execution_context(), type);
         runtime_ = std::make_unique<CrisperWhisperEncoderDecoderRuntime>(*assets_, *weights_, execution_context(),
-            encoder_attention == "flash");
+            runtime_options);
     }
     std::string family() const override { return "crisperwhisper"; }
     runtime::VoiceTaskKind task_kind() const override { return task_; }
