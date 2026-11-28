@@ -331,10 +331,13 @@ CrisperWhisperDecodeResult CrisperWhisperEncoderDecoderRuntime::transcribe(
     if (prompt.empty() || prompt.size() >= static_cast<size_t>(assets_.max_positions) || max_tokens < 1) {
         throw std::runtime_error("CrisperWhisper invalid decoder prompt or token limit");
     }
+    const auto encoder_start = std::chrono::steady_clock::now();
     encode(samples);
+    const auto decoder_start = std::chrono::steady_clock::now();
     auto & g = *graphs_;
     CrisperWhisperDecodeResult result;
     result.features = encoded_features_;
+    result.encoder_ms = std::chrono::duration<double, std::milli>(decoder_start - encoder_start).count();
     std::vector<float> logits, attention;
     const auto * active_prompt = &prompt;
     const auto decode_from = [&](size_t keep, std::optional<int32_t> ban_first, size_t min_new_tokens = 0,
@@ -366,6 +369,7 @@ CrisperWhisperDecodeResult CrisperWhisperEncoderDecoderRuntime::transcribe(
             core::write_tensor_i32(g.slot, {static_cast<int32_t>(cursor.cache_slot)});
             core::write_tensor_f16(g.causal_mask, mask);
             g.decoder.compute();
+            ++result.decoder_steps;
             g.cursor.advance_after_direct_append(1);
             if (step + 1 < static_cast<int64_t>(prefix.size())) {
                 continue;
@@ -561,6 +565,7 @@ CrisperWhisperDecodeResult CrisperWhisperEncoderDecoderRuntime::transcribe(
             }
         }
     }
+    result.decoder_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - decoder_start).count();
     return result;
 }
 
