@@ -1,6 +1,8 @@
 #include "engine/models/crisperwhisper/model.h"
 #include "engine/framework/model_spec/package.h"
 
+#include <algorithm>
+#include <optional>
 #include <stdexcept>
 
 namespace engine::models::crisperwhisper {
@@ -61,6 +63,39 @@ std::shared_ptr<const CrisperWhisperAssets> load_assets(const std::filesystem::p
     if (out->alignment_heads.empty()) {
         throw std::runtime_error("CrisperWhisper alignment heads are missing");
     }
+    // generation_config.lang_to_id, else the <|xx|> tokens after <|startoftranscript|>.
+    out->start_of_transcript = out->tokenizer->find_token_id("<|startoftranscript|>").value_or(-1);
+    const auto language_code = [](const std::string & piece) -> std::optional<std::string> {
+        if (piece.size() < 5 || piece.size() > 9 || piece.compare(0, 2, "<|") != 0 ||
+            piece.compare(piece.size() - 2, 2, "|>") != 0) {
+            return std::nullopt;
+        }
+        auto code = piece.substr(2, piece.size() - 4);
+        for (const char c : code) {
+            if (c < 'a' || c > 'z') {
+                return std::nullopt;
+            }
+        }
+        return code;
+    };
+    if (const auto * table = generation.find("lang_to_id"); table != nullptr && table->is_object()) {
+        for (const auto & [piece, id] : table->as_object()) {
+            const auto code = language_code(piece);
+            if (code && id.is_number() && id.as_i64() >= 0 && id.as_i64() < out->vocabulary_size) {
+                out->languages.emplace_back(*code, static_cast<int32_t>(id.as_i64()));
+            }
+        }
+    } else if (out->start_of_transcript >= 0) {
+        for (int32_t id = out->start_of_transcript + 1; id < out->vocabulary_size; ++id) {
+            const auto code = language_code(out->tokenizer->decode({id}, false));
+            if (!code) {
+                break;
+            }
+            out->languages.emplace_back(*code, id);
+        }
+    }
+    std::sort(out->languages.begin(), out->languages.end(),
+        [](const auto & a, const auto & b) { return a.second < b.second; });
     return out;
 }
 

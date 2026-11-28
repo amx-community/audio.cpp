@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <iomanip>
+#include <sstream>
 #include <stdexcept>
 
 namespace engine::models::crisperwhisper {
@@ -126,7 +128,12 @@ private:
         }
         reset();
         start_time_ = std::chrono::steady_clock::now();
-        language_ = runtime::find_option(request.options, {"language"}).value_or("en");
+        language_ = runtime::find_option(request.options, {"language"}).value_or("auto");
+        // "auto" or no language: detect once per request on the first window.
+        detect_language_ = language_ == "auto" || language_.empty();
+        if (detect_language_) {
+            language_.clear();
+        }
         transcription_mode_ = runtime::find_option(request.options, {"transcription_mode"}).value_or("verbatim");
         transcript_ = request.text_input ? io::trim_ascii_whitespace(request.text_input->text) : "";
         if ((transcription_mode_ == "verbatimize" || task_ == runtime::VoiceTaskKind::Alignment) && transcript_.empty()) {
@@ -179,7 +186,8 @@ private:
         }
         result_.text_output = runtime::Transcript{"", language_};
         started_ = true;
-        trace(debug::LogLevel::Info, "crisperwhisper", "language=" + language_ + " mode=" + transcription_mode_ +
+        trace(debug::LogLevel::Info, "crisperwhisper", "language=" + (detect_language_ ? std::string("auto") : language_) +
+            " mode=" + transcription_mode_ +
             " windows=" + std::to_string(chunks_.size()) + " max_tokens=" + std::to_string(max_tokens_));
     }
     void decode_chunk() {
@@ -193,6 +201,9 @@ private:
         }
         const std::vector<float> samples(audio_.begin() + span.copy_start_sample,
             audio_.begin() + span.copy_start_sample + span.valid_samples);
+        if (detect_language_ && language_.empty()) {
+            detect_language(samples);
+        }
         const auto decoded = runtime_->transcribe(samples,
             assets_->prompt(language_, transcription_mode_, context, transcript_), max_tokens_, language_,
             chunks_.size() == 1 ? 0.0 : next_chunk_ + 1 == chunks_.size() ? 2.0 : 4.0,
@@ -236,6 +247,22 @@ private:
             " eos=" + (decoded.reached_eos ? "true" : "false"));
         ++next_chunk_;
     }
+    void detect_language(const std::vector<float> & samples) {
+        const auto scores = runtime_->detect_language(samples);
+        language_ = scores.ranked.front().first;
+        result_.text_output->language = language_;
+        std::ostringstream line;
+        line << "detected_language=" << language_ << " probability=" << std::fixed << std::setprecision(4)
+             << scores.ranked.front().second << " top=";
+        for (size_t i = 0; i < std::min<size_t>(5, scores.ranked.size()); ++i) {
+            line << (i ? "," : "") << scores.ranked[i].first << ':' << scores.ranked[i].second;
+        }
+        line << " step_ms=" << std::setprecision(1) << scores.decoder_ms << " encoder_ms=" << scores.encoder_ms;
+        trace(debug::LogLevel::Info, "crisperwhisper", line.str());
+        debug::timing_log_scalar("crisperwhisper.language_detection_ms", scores.decoder_ms);
+        debug::timing_log_scalar("crisperwhisper.detected_language", language_);
+        debug::timing_log_scalar("crisperwhisper.language_probability", static_cast<double>(scores.ranked.front().second));
+    }
     std::shared_ptr<const CrisperWhisperAssets> assets_;
     std::shared_ptr<const model_spec::ModelContract> contract_;
     std::unique_ptr<CrisperWhisperWeights> weights_;
@@ -253,6 +280,7 @@ private:
     size_t next_chunk_ = 0;
     bool started_ = false;
     bool return_timestamps_ = false;
+    bool detect_language_ = false;
     std::chrono::steady_clock::time_point start_time_;
 };
 
