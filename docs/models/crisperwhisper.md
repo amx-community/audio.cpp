@@ -44,6 +44,21 @@ the first window, so it costs a single decoder step. An explicit code skips
 detection and decodes exactly as before. A recording that switches language
 mid-way keeps the first window's language; send such parts as separate requests.
 
+### Faster encoder (opt-in)
+
+Two session options trade bit-exactness with the reference for encoder speed. In this
+fork both fast lowerings are the default; `explicit` / `exact` give the reference lowering.
+
+| Session option | Values | Effect |
+|---|---|---|
+| `crisperwhisper.encoder_attention` | `flash` (default), `explicit` | `flash` runs encoder self-attention through `ggml_flash_attn_ext` instead of matmul + softmax over a `[heads, 1500, 1500]` score tensor. On CPU this is the largest single saving. With `GGML_FA_AMX=1` on AMX CPUs the tiled kernel uses BF16 tiles. |
+| `crisperwhisper.encoder_gelu` | `approx_erf` (default), `exact` | `approx_erf` uses the vectorized CPU erf kernel for the encoder GELUs instead of the scalar `erff` loop. |
+
+`flash` and `approx_erf` change rounding, so a word can occasionally differ from the
+explicit path; they do not change the decoding algorithm. Each window's log line reports
+`encoder_ms`, `decoder_ms` and `decoder_steps`; request totals are in the timing log
+(`crisperwhisper.encoder_ms`, `crisperwhisper.decoder_ms`, `crisperwhisper.decoder_steps`).
+
 To restore disfluencies in a known clean transcript, use
 `--request-option transcription_mode=verbatimize --text "Your clean transcript"`.
 This mode requires audio no longer than 30 seconds.
