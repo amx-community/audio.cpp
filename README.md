@@ -21,6 +21,7 @@ and TTS for a personal voice assistant.
 | RNN-T decoder threads | `GIGAAM_ASR_DECODER_THREADS=<n>` (default `min(4, threads)`) | tiny decoder graphs stop paying an OpenMP barrier on every core |
 | Plain Whisper | family `crisperwhisper` with an `openai/whisper-*` checkpoint | runs plain Whisper (e.g. large-v3-turbo) without CrisperWhisper mode tokens |
 | Whisper language detection | `language=auto` (now the default) or no language | one decoder step on the first 30 s picks the language (as `detect_language` in openai/whisper); it is returned in the transcription JSON |
+| Whisper encoder speed | on by default (`crisperwhisper.encoder_attention=flash`, `encoder_gelu=approx_erf`; `explicit` / `exact` for the reference path) | flash attention in the encoder (AMX-BF16 tiles with `GGML_FA_AMX=1`) and a vectorized erf GELU; the cross-attention value cache is kept transposed. Whisper large-v3-turbo q8_0 on 16 threads: 6 s phrase 2.56 s → 1.19 s, 50 min 341 s → 176 s; 0.7 % of words change vs the reference path |
 
 ## Numbers (Xeon Gold 5412U, 24 threads, recognition time without model load)
 
