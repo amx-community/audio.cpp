@@ -135,6 +135,9 @@ public:
         audio_.clear();
         chunks_.clear();
         words_.clear();
+        gap_cut_ = -1.0;
+        gap_cuts_ = 0;
+        retried_until_ = -1;
         publisher_.reset();
         result_ = {};
         encoder_ms_ = decoder_ms_ = 0.0;
@@ -237,8 +240,11 @@ private:
         const auto decoded = runtime_->transcribe(samples,
             assets_->prompt(language_, transcription_mode_, context, transcript_), max_tokens_, language_,
             single_window_ ? 0.0 : (seek_ ? final_window : next_chunk_ + 1 == chunks_.size()) ? 2.0 : 4.0,
-            transcription_mode_ == "verbatimize" ? std::vector<int32_t>{} :
-                assets_->prompt(language_, transcription_mode_ == "verbatim" ? "intended" : "verbatim", context));
+            // A retry of a skipped stretch is checked against the same mode without the previous-text prompt.
+            transcription_mode_ == "verbatimize" ? std::vector<int32_t>{} : gap_cuts_ > 0 ?
+                assets_->prompt(language_, transcription_mode_, "", transcript_) :
+                assets_->prompt(language_, transcription_mode_ == "verbatim" ? "intended" : "verbatim", context),
+            gap_cuts_ > 0);
         const auto & words = decoded.words;
         size_t keep = words.size();
         std::optional<int64_t> next_start;
@@ -285,17 +291,21 @@ private:
             " tokens=" + std::to_string(decoded.tokens.size()) + " committed_words=" + std::to_string(keep) +
             " eos=" + (decoded.reached_eos ? "true" : "false") + timing.str() +
             (seek_ ? " start_sec=" + seconds(span.copy_start_sample) +
-                " next_sec=" + (next_start ? seconds(*next_start) : std::string("end")) : std::string()));
+                " next_sec=" + (next_start ? seconds(*next_start) : std::string("end")) +
+                (span.copy_start_sample + span.valid_samples < static_cast<int64_t>(audio_.size()) && span.valid_samples < window_ ?
+                    " clip_sec=" + seconds(span.copy_start_sample + span.valid_samples) : std::string()) +
+                (gap_cut_ >= 0.0 ? " gap_cut_sec=" + seconds(span.copy_start_sample + std::llround(gap_cut_ * 16000)) : std::string()) +
+                (gap_cuts_ > 0 ? " retry=next" : std::string()) : std::string()));
         if (next_start) {
-            chunks_.push_back(make_span(*next_start));
+            chunks_.push_back(make_span(*next_start, next_limit_));
         }
         ++next_chunk_;
     }
-    audio::AudioChunkSpan make_span(int64_t start) const {
+    audio::AudioChunkSpan make_span(int64_t start, int64_t limit = -1) const {
         audio::AudioChunkSpan span;
         span.index = static_cast<int64_t>(chunks_.size());
         span.output_start_sample = span.copy_start_sample = start;
-        span.valid_samples = std::min<int64_t>(window_, static_cast<int64_t>(audio_.size()) - start);
+        span.valid_samples = std::min<int64_t>(window_, (limit > start ? limit : static_cast<int64_t>(audio_.size())) - start);
         return span;
     }
     static std::string seconds(int64_t samples) {
@@ -305,7 +315,7 @@ private:
     }
     // Seek planning for the window just decoded: how many words to commit and where the next window starts.
     std::optional<int64_t> plan_seek(const CrisperWhisperDecodeResult & decoded, const audio::AudioChunkSpan & span,
-        bool final_window, size_t & keep) const {
+        bool final_window, size_t & keep) {
         const auto & words = decoded.words;
         const double window_sec = static_cast<double>(span.valid_samples) / 16000;
         keep = words.size();
@@ -319,26 +329,68 @@ private:
                 --keep;
             }
         }
+        // A stretch with speech energy but no words means the decoder skipped it: it often jumps ahead (after the
+        // previous-text prompt, over voice-over or a clip), and the alignment then pins the first word after the
+        // jump to the start of the stretch. Commit only the words before the stretch, without the one just before
+        // it, and decode the stretch again in a short window that ends where the words resume, so the decoder
+        // cannot jump over it; that retry also tries the prompt without previous text and keeps the denser decode.
+        // Music and other non-speech sound pass this check too; for them the retry costs one short window.
+        gap_cut_ = -1.0;
+        next_limit_ = -1;
+        double gap_end = -1.0;
+        {
+            double covered = 0.0;
+            for (size_t i = 0; i < keep; ++i) {
+                if (words[i].start < 0) {
+                    continue;
+                }
+                // Each stretch is decoded again once: a gap that ends where an earlier retry ended is accepted.
+                const auto resume = span.copy_start_sample + static_cast<int64_t>(std::llround(words[i].start * 16000));
+                if (resume > retried_until_ + 16000 &&
+                    active_seconds(decoded, covered, words[i].start) >= kGapSpeechSec) {
+                    gap_cut_ = covered;
+                    gap_end = words[i].start;
+                    keep = i > 0 ? i - 1 : 0;
+                    break;
+                }
+                covered = std::max(covered, words[i].end);
+            }
+        }
+        gap_cuts_ = gap_cut_ >= 0.0 ? gap_cuts_ + 1 : 0;
         double last_end = -1.0;
         for (size_t i = 0; i < keep; ++i) {
             last_end = std::max(last_end, words[i].end);
         }
         double advance;
-        if (last_end >= 0.0) {
+        const bool clipped = span.copy_start_sample + span.valid_samples < static_cast<int64_t>(audio_.size()) &&
+            span.valid_samples < window_;
+        if (gap_cut_ >= 0.0) {
+            advance = std::max(last_end, 0.0);
+        } else if (last_end < 0.0 && clipped) {
+            // nothing in a retried stretch: go on just before its end
+            advance = window_sec - kEdgeSec;
+        } else if (last_end >= 0.0) {
             advance = last_end;
         } else if (!final_window && keep < words.size() && words[keep].start >= 0.0) {
             advance = words[keep].start;
         } else {
             advance = window_sec;
         }
-        if (final_window) {
+        if (final_window && gap_cut_ < 0.0) {
             // The last window stopped early with speech left after its last word: decode the rest too.
             if (last_end < 0.0 || !decoded.reached_eos || window_sec - last_end < kTailSec ||
                 active_seconds(decoded, last_end, window_sec) < kTailSpeechSec) {
                 return std::nullopt;
             }
         }
-        advance = std::max(advance, kMinAdvanceSec);
+        if (gap_cut_ >= 0.0) {
+            // The retry window ends where the words resume, or earlier if the stretch is long.
+            next_limit_ = span.copy_start_sample + static_cast<int64_t>(std::llround(
+                std::min(gap_end, advance + kRetrySec) * 16000));
+            retried_until_ = next_limit_;
+        } else {
+            advance = std::max(advance, kMinAdvanceSec);
+        }
         const auto next = span.copy_start_sample + static_cast<int64_t>(std::llround(advance * 16000));
         if (next >= static_cast<int64_t>(audio_.size())) {
             return std::nullopt;
@@ -408,7 +460,12 @@ private:
     static constexpr double kTailSec = 2.0;         // final window: unheard tail that may hold speech
     static constexpr double kTailSpeechSec = 1.0;   // ... and needs this much speech energy to be decoded
     int64_t max_tokens_ = 256, hop_ = 416000, window_ = 480000;
+    static constexpr double kGapSpeechSec = 2.0;    // speech without words that marks a skipped stretch
+    static constexpr double kRetrySec = 10.0;       // ... which is decoded again in windows at most this long
     bool seek_ = false, single_window_ = false;
+    double gap_cut_ = -1.0;
+    int64_t next_limit_ = -1, retried_until_ = -1;
+    int gap_cuts_ = 0;
     int sample_rate_ = 16000;
     std::vector<float> audio_;
     std::vector<audio::AudioChunkSpan> chunks_;
