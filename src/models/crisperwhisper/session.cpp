@@ -105,6 +105,9 @@ public:
                 result_.text_output->text += word.text;
             }
         }
+        debug::timing_log_scalar("crisperwhisper.encoder_ms", encoder_ms_);
+        debug::timing_log_scalar("crisperwhisper.decoder_ms", decoder_ms_);
+        debug::timing_log_scalar("crisperwhisper.decoder_steps", decoder_steps_);
         debug::timing_log_scalar("session.wall_ms", debug::elapsed_ms(start_time_));
         auto result = std::move(result_);
         reset();
@@ -118,6 +121,8 @@ public:
         words_.clear();
         publisher_.reset();
         result_ = {};
+        encoder_ms_ = decoder_ms_ = 0.0;
+        decoder_steps_ = 0;
     }
 
 private:
@@ -242,13 +247,22 @@ private:
         if (chunks_.size() == 1) {
             result_.text_output->text = io::trim_ascii_whitespace(assets_->decode_text(decoded.tokens));
         }
+        encoder_ms_ += decoded.encoder_ms;
+        decoder_ms_ += decoded.decoder_ms;
+        decoder_steps_ += decoded.decoder_steps;
+        std::ostringstream timing;
+        timing << std::fixed << std::setprecision(1) << " encoder_ms=" << decoded.encoder_ms
+               << " decoder_ms=" << decoded.decoder_ms << " decoder_steps=" << decoded.decoder_steps;
         trace(debug::LogLevel::Info, "crisperwhisper", "window=" + std::to_string(next_chunk_) +
             " tokens=" + std::to_string(decoded.tokens.size()) + " committed_words=" + std::to_string(keep) +
-            " eos=" + (decoded.reached_eos ? "true" : "false"));
+            " eos=" + (decoded.reached_eos ? "true" : "false") + timing.str());
         ++next_chunk_;
     }
     void detect_language(const std::vector<float> & samples) {
         const auto scores = runtime_->detect_language(samples);
+        encoder_ms_ += scores.encoder_ms;
+        decoder_ms_ += scores.decoder_ms;
+        ++decoder_steps_;
         language_ = scores.ranked.front().first;
         result_.text_output->language = language_;
         std::ostringstream line;
@@ -281,6 +295,8 @@ private:
     bool started_ = false;
     bool return_timestamps_ = false;
     bool detect_language_ = false;
+    double encoder_ms_ = 0.0, decoder_ms_ = 0.0;
+    int64_t decoder_steps_ = 0;
     std::chrono::steady_clock::time_point start_time_;
 };
 
