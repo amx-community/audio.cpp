@@ -34,8 +34,14 @@ public:
         }
         const auto type = assets::parse_tensor_storage_type(
             runtime::find_option(options.options, {"crisperwhisper.weight_type"}).value_or("native"));
+        const auto encoder_attention =
+            runtime::find_option(options.options, {"crisperwhisper.encoder_attention"}).value_or("explicit");
+        if (encoder_attention != "explicit" && encoder_attention != "flash") {
+            throw std::runtime_error("CrisperWhisper encoder_attention must be explicit or flash");
+        }
         weights_ = load_weights(*assets_, execution_context(), type);
-        runtime_ = std::make_unique<CrisperWhisperEncoderDecoderRuntime>(*assets_, *weights_, execution_context());
+        runtime_ = std::make_unique<CrisperWhisperEncoderDecoderRuntime>(*assets_, *weights_, execution_context(),
+            encoder_attention == "flash");
     }
     std::string family() const override { return "crisperwhisper"; }
     runtime::VoiceTaskKind task_kind() const override { return task_; }

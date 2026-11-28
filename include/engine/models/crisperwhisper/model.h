@@ -80,7 +80,8 @@ std::unique_ptr<CrisperWhisperWeights> load_weights(
 class CrisperWhisperEncoderDecoderRuntime {
 public:
     CrisperWhisperEncoderDecoderRuntime(const CrisperWhisperAssets & assets,
-        const CrisperWhisperWeights & weights, core::ExecutionContext & execution);
+        const CrisperWhisperWeights & weights, core::ExecutionContext & execution,
+        bool encoder_flash_attention = false);
     ~CrisperWhisperEncoderDecoderRuntime();
     CrisperWhisperDecodeResult transcribe(const std::vector<float> & samples,
         const std::vector<int32_t> & prompt, int64_t max_tokens,
@@ -96,6 +97,7 @@ private:
     const CrisperWhisperAssets & assets_;
     const CrisperWhisperWeights & weights_;
     core::ExecutionContext & execution_;
+    bool encoder_flash_attention_ = false;
     audio::WhisperLogMelExtractor frontend_;
     std::unique_ptr<Graphs> graphs_;
     std::vector<float> encoded_samples_;

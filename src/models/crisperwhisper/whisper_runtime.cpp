@@ -153,7 +153,8 @@ struct CrisperWhisperEncoderDecoderRuntime::Graphs {
     WhisperGraph encoder, decoder;
     runtime::BoundedStaticKVDecodeCursor cursor;
 
-    Graphs(const CrisperWhisperAssets & a, const CrisperWhisperWeights & w, core::ExecutionContext & execution)
+    Graphs(const CrisperWhisperAssets & a, const CrisperWhisperWeights & w, core::ExecutionContext & execution,
+        bool encoder_flash_attention)
         : execution(execution), encoder(execution), decoder(execution) {
         state.reset(ggml_init({4 * 1024 * 1024, nullptr, true}));
         if (!state) {
@@ -185,7 +186,9 @@ struct CrisperWhisperEncoderDecoderRuntime::Graphs {
         ctx.ggml = encoder.context.get();
         ctx.module_instance_name = "crisperwhisper.encoder";
         ggml_set_input(features.tensor);
-        auto encoded = modules::WhisperEmbeddingModule(a.encoder).build(ctx, features, w.encoder);
+        auto encoder_config = a.encoder;
+        encoder_config.use_flash_attention = encoder_flash_attention;
+        auto encoded = modules::WhisperEmbeddingModule(encoder_config).build(ctx, features, w.encoder);
         modules::AttentionConfig cross_config{d, h, true};
         cross_config.use_packed_kv = true;
         for (size_t i = 0; i < w.decoder.size(); ++i) {
@@ -245,8 +248,9 @@ struct CrisperWhisperEncoderDecoderRuntime::Graphs {
 };
 
 CrisperWhisperEncoderDecoderRuntime::CrisperWhisperEncoderDecoderRuntime(
-    const CrisperWhisperAssets & assets, const CrisperWhisperWeights & weights, core::ExecutionContext & execution)
-    : assets_(assets), weights_(weights), execution_(execution),
+    const CrisperWhisperAssets & assets, const CrisperWhisperWeights & weights, core::ExecutionContext & execution,
+    bool encoder_flash_attention)
+    : assets_(assets), weights_(weights), execution_(execution), encoder_flash_attention_(encoder_flash_attention),
       frontend_({16000, 400, 160, assets.encoder.n_mels, audio::STFTFamily::Kokoro}) {}
 
 CrisperWhisperEncoderDecoderRuntime::~CrisperWhisperEncoderDecoderRuntime() = default;
@@ -257,7 +261,7 @@ void CrisperWhisperEncoderDecoderRuntime::encode(const std::vector<float> & samp
         throw std::runtime_error("CrisperWhisper encoder input must be non-empty and at most 30 seconds");
     }
     if (!graphs_) {
-        graphs_ = std::make_unique<Graphs>(assets_, weights_, execution_);
+        graphs_ = std::make_unique<Graphs>(assets_, weights_, execution_, encoder_flash_attention_);
     }
     if (encoded_ && samples == encoded_samples_) {
         return;

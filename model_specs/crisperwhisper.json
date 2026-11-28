@@ -213,6 +213,17 @@
         ],
         "description": "Matmul weight storage type.",
         "default": "native"
+      },
+      {
+        "name": "encoder_attention",
+        "required": false,
+        "type": "enum",
+        "values": [
+          "explicit",
+          "flash"
+        ],
+        "description": "Encoder self-attention lowering: explicit matmul + softmax, or ggml flash attention (with GGML_FA_AMX=1 on AMX CPUs, BF16 tiles).",
+        "default": "explicit"
       }
     ],
     "load": []
