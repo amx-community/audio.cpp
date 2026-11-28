@@ -62,6 +62,10 @@ struct CrisperWhisperDecodeResult {
     std::vector<CrisperWhisperWord> words;
     bool reached_eos = false;
     double stop_probability = -1.0;
+    // Wall time of this window: encoder (0 when the language probe already encoded it) and all decoder steps.
+    double encoder_ms = 0.0;
+    double decoder_ms = 0.0;
+    int64_t decoder_steps = 0;
 };
 
 std::vector<CrisperWhisperWord> align_words(const CrisperWhisperAssets & assets,
