@@ -92,7 +92,7 @@ public:
     CrisperWhisperDecodeResult transcribe(const std::vector<float> & samples,
         const std::vector<int32_t> & prompt, int64_t max_tokens,
         const std::string & language, double recovery_tail_sec = 0.0,
-        const std::vector<int32_t> & sibling_prompt = {});
+        const std::vector<int32_t> & sibling_prompt = {}, bool keep_denser_sibling = false);
     // One decoder step after <|startoftranscript|> (openai/whisper detect_language); the encoder
     // output is reused by the next transcribe() of the same samples.
     CrisperWhisperLanguageScores detect_language(const std::vector<float> & samples);

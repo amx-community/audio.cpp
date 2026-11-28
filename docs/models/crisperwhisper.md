@@ -135,7 +135,7 @@ live microphone chunks. See [usage](../usage.md) for server options.
 | `transcription_mode` | `verbatim` | `verbatim`, `intended`, or `verbatimize` with a clean transcript supplied through `--text`. |
 | `return_timestamps` | `false` | Return word timestamps. |
 | `max_tokens` | `256` | Maximum generated tokens per window, up to 439 and limited by remaining decoder context. |
-| `audio_chunk_mode` | `auto` | `auto` seeks: the next window starts at the end of the last word kept from the previous one, so a window that stops early does not drop the rest of its audio (as openai/whisper `transcribe()` does with word timestamps). `fixed` steps by `duration - overlap`. `none` requires at most 30 seconds. |
+| `audio_chunk_mode` | `auto` | `auto` seeks: the next window starts at the end of the last word kept from the previous one, so a window that stops early does not drop the rest of its audio (as openai/whisper `transcribe()` does with word timestamps). A stretch with speech energy but no words inside a window (the decoder jumped over it) is decoded again in a window of at most 10 seconds that ends where the words resume, with and without the previous-text prompt. `fixed` steps by `duration - overlap`. `none` requires at most 30 seconds. |
 | `audio_chunk_duration_sec` | `30` | Encoder window length, at most 30 seconds. |
 | `audio_chunk_overlap_sec` | `4` | Overlap between `fixed` windows; must be less than window length. |
 
