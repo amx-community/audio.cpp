@@ -20,6 +20,7 @@ and TTS for a personal voice assistant.
 | **GigaAM-v4** | family `gigaam_asr`, session option `gigaam_asr.head=e2e\|raw` | port of [ai-sage/GigaAM-v4](https://huggingface.co/ai-sage/GigaAM-v4) (Zapformer encoder, Russian + English, MIT); not in upstream yet |
 | RNN-T decoder threads | `GIGAAM_ASR_DECODER_THREADS=<n>` (default `min(4, threads)`) | tiny decoder graphs stop paying an OpenMP barrier on every core |
 | Plain Whisper | family `crisperwhisper` with an `openai/whisper-*` checkpoint | runs plain Whisper (e.g. large-v3-turbo) without CrisperWhisper mode tokens |
+| Whisper language detection | `language=auto` (now the default) or no language | one decoder step on the first 30 s picks the language (as `detect_language` in openai/whisper); it is returned in the transcription JSON |
 
 ## Numbers (Xeon Gold 5412U, 24 threads, recognition time without model load)
 
