@@ -14,7 +14,7 @@ license. See the checkpoint's license before using or redistributing them.
 | Tasks | `asr`, `align` |
 | Modes | ASR: `offline`, `streaming`; alignment: `offline` |
 | Output | Transcript and optional word timestamps |
-| Long-form audio | Overlapping continuation windows, up to 30 seconds each |
+| Long-form audio | Continuation windows up to 30 seconds; each starts where the previous one's last kept word ends |
 | Languages | Whisper language codes, or automatic detection (default) |
 
 The BF16 and Q8_0 GGUF packages contain the tokenizer and configuration. Use
@@ -135,9 +135,9 @@ live microphone chunks. See [usage](../usage.md) for server options.
 | `transcription_mode` | `verbatim` | `verbatim`, `intended`, or `verbatimize` with a clean transcript supplied through `--text`. |
 | `return_timestamps` | `false` | Return word timestamps. |
 | `max_tokens` | `256` | Maximum generated tokens per window, up to 439 and limited by remaining decoder context. |
-| `audio_chunk_mode` | `auto` | `auto` and `fixed` use continuation windows; `none` requires at most 30 seconds. |
+| `audio_chunk_mode` | `auto` | `auto` seeks: the next window starts at the end of the last word kept from the previous one, so a window that stops early does not drop the rest of its audio (as openai/whisper `transcribe()` does with word timestamps). `fixed` steps by `duration - overlap`. `none` requires at most 30 seconds. |
 | `audio_chunk_duration_sec` | `30` | Encoder window length, at most 30 seconds. |
-| `audio_chunk_overlap_sec` | `4` | Overlap between windows; must be less than window length. |
+| `audio_chunk_overlap_sec` | `4` | Overlap between `fixed` windows; must be less than window length. |
 
 ## Session Options (use with `--session-option`)
 
