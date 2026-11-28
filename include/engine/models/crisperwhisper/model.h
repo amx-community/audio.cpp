@@ -26,6 +26,9 @@ struct CrisperWhisperAssets {
     std::vector<int32_t> suppress;
     std::vector<bool> control_tokens;
     std::vector<std::pair<int64_t, int64_t>> alignment_heads;
+    // Language code -> token id of <|xx|>, in vocabulary order.
+    std::vector<std::pair<std::string, int32_t>> languages;
+    int32_t start_of_transcript = -1;
 
     std::vector<int32_t> prompt(const std::string & language, const std::string & mode,
                                 const std::string & context = {}, const std::string & transcript = {}) const;
@@ -38,6 +41,13 @@ struct CrisperWhisperWeights {
     std::vector<modules::TransformerDecoderBlockWeights> decoder;
     core::TensorValue embedding, positions;
     modules::NormWeights decoder_norm;
+};
+
+// Spoken-language probabilities for one encoder window, most likely first.
+struct CrisperWhisperLanguageScores {
+    std::vector<std::pair<std::string, float>> ranked;
+    double encoder_ms = 0.0;
+    double decoder_ms = 0.0;
 };
 
 struct CrisperWhisperWord {
@@ -72,14 +82,21 @@ public:
         const std::vector<int32_t> & prompt, int64_t max_tokens,
         const std::string & language, double recovery_tail_sec = 0.0,
         const std::vector<int32_t> & sibling_prompt = {});
+    // One decoder step after <|startoftranscript|> (openai/whisper detect_language); the encoder
+    // output is reused by the next transcribe() of the same samples.
+    CrisperWhisperLanguageScores detect_language(const std::vector<float> & samples);
 
 private:
     struct Graphs;
+    void encode(const std::vector<float> & samples);
     const CrisperWhisperAssets & assets_;
     const CrisperWhisperWeights & weights_;
     core::ExecutionContext & execution_;
     audio::WhisperLogMelExtractor frontend_;
     std::unique_ptr<Graphs> graphs_;
+    std::vector<float> encoded_samples_;
+    audio::WhisperLogMelFeatures encoded_features_;
+    bool encoded_ = false;
 };
 
 std::shared_ptr<runtime::IVoiceModelLoader> make_crisperwhisper_loader();
