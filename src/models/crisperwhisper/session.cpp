@@ -35,12 +35,12 @@ public:
         const auto type = assets::parse_tensor_storage_type(
             runtime::find_option(options.options, {"crisperwhisper.weight_type"}).value_or("native"));
         const auto encoder_attention =
-            runtime::find_option(options.options, {"crisperwhisper.encoder_attention"}).value_or("explicit");
+            runtime::find_option(options.options, {"crisperwhisper.encoder_attention"}).value_or("flash");
         if (encoder_attention != "explicit" && encoder_attention != "flash") {
             throw std::runtime_error("CrisperWhisper encoder_attention must be explicit or flash");
         }
         const auto encoder_gelu =
-            runtime::find_option(options.options, {"crisperwhisper.encoder_gelu"}).value_or("exact");
+            runtime::find_option(options.options, {"crisperwhisper.encoder_gelu"}).value_or("approx_erf");
         if (encoder_gelu != "exact" && encoder_gelu != "approx_erf") {
             throw std::runtime_error("CrisperWhisper encoder_gelu must be exact or approx_erf");
         }
