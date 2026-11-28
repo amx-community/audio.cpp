@@ -1632,8 +1632,10 @@ HttpResponse ServerState::run_transcription(
         throw std::runtime_error("transcription timing requires audio_input");
     }
     if (!detail) {
+        const auto & language = result.text_output->language;
         return json_response(
             "{\"text\":" + json_quote(result.text_output->text) +
+            (language.empty() ? std::string() : ",\"language\":" + json_quote(language)) +
             ",\"timing\":" + timing_json(timed_result.wall_ms, *request.audio_input) + "}");
     }
     // Models that align words or separate speakers report them through the same
