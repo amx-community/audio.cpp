@@ -17,7 +17,7 @@ and TTS for a personal voice assistant.
 | AMX flash attention | `GGML_FA_AMX=1` | Q·Kᵀ and softmax·V of the tiled CPU flash attention on AMX-BF16 tiles |
 | RoPE memo | `GGML_ROPE_MEMO=1` | caches RoPE sin/cos rows that DiT models recompute in every layer and step |
 | AMX Conv1d for HiFT | `AUDIOCPP_HIFT_AMX=1` | stride-1 Conv1d of the HiFT vocoder on AMX-BF16 tiles, no im2col |
-| **GigaAM-v4** | family `gigaam_asr`, session option `gigaam_asr.head=e2e\|raw` | port of [ai-sage/GigaAM-v4](https://huggingface.co/ai-sage/GigaAM-v4) (Zapformer encoder, Russian + English, MIT); not in upstream yet |
+| **GigaAM-v4** | family `gigaam_asr`, session option `gigaam_asr.head=e2e\|raw`; ready GGUFs: [amx-community/GigaAM-v4-GGUF](https://huggingface.co/amx-community/GigaAM-v4-GGUF) | port of [ai-sage/GigaAM-v4](https://huggingface.co/ai-sage/GigaAM-v4) (Zapformer encoder, Russian + English, MIT); merged upstream in [#1434](https://github.com/0xShug0/audio.cpp/pull/1434) |
 | RNN-T decoder threads | `GIGAAM_ASR_DECODER_THREADS=<n>` (default `min(4, threads)`) | tiny decoder graphs stop paying an OpenMP barrier on every core |
 | Plain Whisper | family `crisperwhisper` with an `openai/whisper-*` checkpoint | runs plain Whisper (e.g. large-v3-turbo) without CrisperWhisper mode tokens |
 | Whisper language detection | `language=auto` (now the default) or no language | one decoder step on the first 30 s picks the language (as `detect_language` in openai/whisper); it is returned in the transcription JSON |
