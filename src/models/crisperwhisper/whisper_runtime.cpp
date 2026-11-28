@@ -334,7 +334,8 @@ CrisperWhisperLanguageScores CrisperWhisperEncoderDecoderRuntime::detect_languag
 
 CrisperWhisperDecodeResult CrisperWhisperEncoderDecoderRuntime::transcribe(
     const std::vector<float> & samples, const std::vector<int32_t> & prompt, int64_t max_tokens,
-    const std::string & language, double recovery_tail_sec, const std::vector<int32_t> & sibling_prompt) {
+    const std::string & language, double recovery_tail_sec, const std::vector<int32_t> & sibling_prompt,
+    bool keep_denser_sibling) {
     const auto max_samples = static_cast<size_t>(assets_.encoder.n_audio_ctx * 320);
     if (samples.empty() || samples.size() > max_samples) {
         throw std::runtime_error("CrisperWhisper encoder input must be non-empty and at most 30 seconds");
@@ -499,7 +500,16 @@ CrisperWhisperDecodeResult CrisperWhisperEncoderDecoderRuntime::transcribe(
             decode_from(0, std::nullopt);
             const auto reference_count = word_count(result.tokens);
             active_prompt = &prompt;
-            if (reference_count >= 8 && best_count < 0.5 * reference_count) {
+            // keep_denser_sibling: the sibling is an alternative prompt for audio the caller saw skipped once
+            // (the same mode without the previous-text prompt); keep whichever decode has more words, no sampling.
+            if (keep_denser_sibling && reference_count > best_count) {
+                best_count = reference_count;
+                best.tokens = std::move(result.tokens);
+                best.attention = std::move(result.attention);
+                best.reached_eos = result.reached_eos;
+                best.stop_probability = result.stop_probability;
+            }
+            if (!keep_denser_sibling && reference_count >= 8 && best_count < 0.5 * reference_count) {
                 bool recovered = false;
                 uint32_t seed = 0;
                 for (float temperature : {0.4f, 0.6f, 0.8f, 1.0f}) {
