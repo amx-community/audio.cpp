@@ -138,6 +138,7 @@ public:
         gap_cut_ = -1.0;
         gap_cuts_ = 0;
         retried_until_ = -1;
+        stretch_end_ = -1;
         publisher_.reset();
         result_ = {};
         encoder_ms_ = decoder_ms_ = 0.0;
@@ -399,6 +400,24 @@ private:
             span.valid_samples < window_;
         if (gap_cut_ >= 0.0) {
             advance = std::max(last_end, 0.0);
+        } else if (clipped && keep <= kFewWords) {
+            // A retry that heard at most a few words (music, noise, a jingle): go on just before its end, or from
+            // the first word it left to the next window; if the stretch goes on, decode its rest as the next retry.
+            advance = window_sec - kEdgeSec;
+            if (keep > 0 && keep < words.size() && words[keep].start >= 0.0) {
+                advance = std::min(advance, words[keep].start);
+            }
+            advance = std::max(advance, last_end);
+            const auto at = span.copy_start_sample + static_cast<int64_t>(std::llround(advance * 16000));
+            if (stretch_end_ > at + static_cast<int64_t>(kTileMinSec * 16000)) {
+                next_limit_ = std::min(stretch_end_, at + static_cast<int64_t>(kRetrySec * 16000));
+                retried_until_ = next_limit_;
+                gap_cuts_ = 1;
+            }
+            if (at >= static_cast<int64_t>(audio_.size())) {
+                return std::nullopt;
+            }
+            return at;
         } else if (last_end < 0.0 && clipped) {
             // nothing in a retried stretch: go on just before its end
             advance = window_sec - kEdgeSec;
@@ -421,6 +440,7 @@ private:
             next_limit_ = span.copy_start_sample + static_cast<int64_t>(std::llround(
                 std::min(gap_end, advance + kRetrySec) * 16000));
             retried_until_ = next_limit_;
+            stretch_end_ = span.copy_start_sample + static_cast<int64_t>(std::llround(gap_end * 16000));
         } else {
             advance = std::max(advance, kMinAdvanceSec);
         }
@@ -495,10 +515,12 @@ private:
     int64_t max_tokens_ = 256, hop_ = 416000, window_ = 480000;
     static constexpr double kGapSpeechSec = 2.0;    // speech without words that marks a skipped stretch
     static constexpr double kRetrySec = 10.0;       // ... which is decoded again in windows at most this long
+    static constexpr size_t kFewWords = 3;          // a retry with at most this many words heard no speech
+    static constexpr double kTileMinSec = 3.0;      // ... and the rest of its stretch is retried if this long
     static constexpr size_t kStyleWords = 40;       // committed words without punctuation that mean the style broke
     bool seek_ = false, single_window_ = false;
     double gap_cut_ = -1.0;
-    int64_t next_limit_ = -1, retried_until_ = -1;
+    int64_t next_limit_ = -1, retried_until_ = -1, stretch_end_ = -1;
     int gap_cuts_ = 0;
     int sample_rate_ = 16000;
     std::vector<float> audio_;
