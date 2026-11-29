@@ -152,6 +152,61 @@ struct CrisperWhisperEncoderDecoderRuntime::Graphs {
     std::vector<TensorValue> alignment;
     WhisperGraph encoder, decoder;
     runtime::BoundedStaticKVDecodeCursor cursor;
+    // Short encoder (CrisperWhisperEncoderDecoderRuntime::kShortWindowFrames), built on first use: it writes the
+    // first frames of the cross-attention caches and leaves the rest as they are.
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> short_state{nullptr, ggml_free};
+    std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> short_buffer{nullptr, ggml_backend_buffer_free};
+    TensorValue short_features;
+    std::unique_ptr<WhisperGraph> short_encoder;
+
+    void build_short_encoder(const CrisperWhisperAssets & a, const CrisperWhisperWeights & w,
+        const CrisperWhisperRuntimeOptions & options, int64_t frames) {
+        short_state.reset(ggml_init({1024 * 1024, nullptr, true}));
+        if (!short_state) {
+            throw std::runtime_error("CrisperWhisper short encoder state allocation failed");
+        }
+        core::ModuleBuildContext ctx{};
+        ctx.ggml = short_state.get();
+        ctx.backend_type = execution.backend_type();
+        short_features = core::make_tensor(ctx, GGML_TYPE_F32, TensorShape::from_dims({1, a.encoder.n_mels, 2 * frames}));
+        short_buffer.reset(ggml_backend_alloc_ctx_tensors(short_state.get(), execution.backend()));
+        if (!short_buffer) {
+            throw std::runtime_error("CrisperWhisper short encoder state allocation failed");
+        }
+        short_encoder = std::make_unique<WhisperGraph>(execution);
+        ctx.ggml = short_encoder->context.get();
+        ctx.module_instance_name = "crisperwhisper.encoder";
+        ggml_set_input(short_features.tensor);
+        auto encoder_config = a.encoder;
+        encoder_config.use_flash_attention = options.encoder_flash_attention;
+        encoder_config.gelu = options.encoder_gelu;
+        auto encoded = modules::WhisperEmbeddingModule(encoder_config).build(ctx, short_features, w.encoder);
+        modules::AttentionConfig cross_config{a.encoder.n_audio_state, a.decoder_heads, true};
+        cross_config.use_packed_kv = true;
+        const auto first_frames = [&](ggml_tensor * cache, int axis) {
+            if (cache->ne[axis] != a.encoder.n_audio_ctx) {
+                throw std::runtime_error("CrisperWhisper cross-attention cache has an unexpected frame axis");
+            }
+            int64_t ne[4] = {cache->ne[0], cache->ne[1], cache->ne[2], cache->ne[3]};
+            ne[axis] = frames;
+            return ggml_view_4d(ctx.ggml, cache, ne[0], ne[1], ne[2], ne[3], cache->nb[1], cache->nb[2], cache->nb[3], 0);
+        };
+        const auto copy_into = [&](ggml_tensor * source, ggml_tensor * view) {
+            for (int i = 0; i < 4; ++i) {
+                if (source->ne[i] != view->ne[i]) {
+                    throw std::runtime_error("CrisperWhisper short encoder cache shape mismatch");
+                }
+            }
+            ggml_build_forward_expand(short_encoder->graph, ggml_cpy(ctx.ggml, source, view));
+        };
+        for (size_t i = 0; i < w.decoder.size(); ++i) {
+            const auto kv = modules::CrossAttentionModule(cross_config).build_key_value(ctx, encoded, w.decoder[i].cross_attention);
+            copy_into(kv.key.tensor, first_frames(cross[i].key.tensor, 1));
+            const auto value_t = modules::TransposeModule({{0, 1, 3, 2}, 4}).build(ctx, kv.value);
+            copy_into(value_t.tensor, first_frames(cross[i].value.tensor, 0));
+        }
+        short_encoder->allocate();
+    }
 
     Graphs(const CrisperWhisperAssets & a, const CrisperWhisperWeights & w, core::ExecutionContext & execution,
         const CrisperWhisperRuntimeOptions & options)
@@ -283,6 +338,52 @@ void CrisperWhisperEncoderDecoderRuntime::encode(const std::vector<float> & samp
     encoded_ = true;
 }
 
+void CrisperWhisperEncoderDecoderRuntime::encode_short(const std::vector<float> & samples) {
+    if (samples.empty() || samples.size() > kShortWindowSamples) {
+        throw std::runtime_error("CrisperWhisper short encoder input must be non-empty and at most 10 seconds");
+    }
+    if (!graphs_) {
+        graphs_ = std::make_unique<Graphs>(assets_, weights_, execution_, options_);
+    }
+    auto & g = *graphs_;
+    if (silence_cache_.empty()) {
+        encode(std::vector<float>(static_cast<size_t>(assets_.encoder.n_audio_ctx * 320), 0.0f));
+        for (const auto & kv : g.cross) {
+            for (const auto * tensor : {kv.key.tensor, kv.value.tensor}) {
+                silence_cache_.emplace_back(ggml_nbytes(tensor));
+                ggml_backend_tensor_get(tensor, silence_cache_.back().data(), 0, silence_cache_.back().size());
+            }
+        }
+    }
+    if (!g.short_encoder) {
+        g.build_short_encoder(assets_, weights_, options_, kShortWindowFrames);
+    }
+    size_t index = 0;
+    for (const auto & kv : g.cross) {
+        for (auto * tensor : {kv.key.tensor, kv.value.tensor}) {
+            ggml_backend_tensor_set(tensor, silence_cache_[index].data(), 0, silence_cache_[index].size());
+            ++index;
+        }
+    }
+    // The same log-mel as a full window (the audio padded to 30 s), of which the short encoder reads the start.
+    std::vector<float> padded = samples;
+    padded.resize(static_cast<size_t>(assets_.encoder.n_audio_ctx * 320), 0.0f);
+    encoded_features_ = frontend_.compute(padded, execution_.config().threads);
+    const auto frames = static_cast<size_t>(encoded_features_.frames);
+    const auto bins = static_cast<size_t>(encoded_features_.mel_bins);
+    const auto short_frames = static_cast<size_t>(2 * kShortWindowFrames);
+    std::vector<float> head(bins * short_frames);
+    for (size_t m = 0; m < bins; ++m) {
+        std::copy(encoded_features_.values.begin() + m * frames, encoded_features_.values.begin() + m * frames + short_frames,
+            head.begin() + m * short_frames);
+    }
+    core::write_tensor_f32(g.short_features, head);
+    g.short_encoder->compute();
+    // The caches now hold this short encoding: a full decode of any samples encodes again.
+    encoded_ = false;
+    encoded_samples_.clear();
+}
+
 CrisperWhisperLanguageScores CrisperWhisperEncoderDecoderRuntime::detect_language(const std::vector<float> & samples) {
     if (assets_.languages.empty() || assets_.start_of_transcript < 0) {
         throw std::runtime_error("CrisperWhisper language detection needs a multilingual checkpoint with language tokens");
@@ -335,7 +436,7 @@ CrisperWhisperLanguageScores CrisperWhisperEncoderDecoderRuntime::detect_languag
 CrisperWhisperDecodeResult CrisperWhisperEncoderDecoderRuntime::transcribe(
     const std::vector<float> & samples, const std::vector<int32_t> & prompt, int64_t max_tokens,
     const std::string & language, double recovery_tail_sec, const std::vector<int32_t> & sibling_prompt,
-    bool keep_denser_sibling) {
+    bool keep_denser_sibling, bool short_window) {
     const auto max_samples = static_cast<size_t>(assets_.encoder.n_audio_ctx * 320);
     if (samples.empty() || samples.size() > max_samples) {
         throw std::runtime_error("CrisperWhisper encoder input must be non-empty and at most 30 seconds");
@@ -344,7 +445,11 @@ CrisperWhisperDecodeResult CrisperWhisperEncoderDecoderRuntime::transcribe(
         throw std::runtime_error("CrisperWhisper invalid decoder prompt or token limit");
     }
     const auto encoder_start = std::chrono::steady_clock::now();
-    encode(samples);
+    if (short_window) {
+        encode_short(samples);
+    } else {
+        encode(samples);
+    }
     const auto decoder_start = std::chrono::steady_clock::now();
     auto & g = *graphs_;
     CrisperWhisperDecodeResult result;

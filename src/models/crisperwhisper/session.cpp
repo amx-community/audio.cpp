@@ -231,20 +231,42 @@ private:
             }
             context += words_[i];
         }
+        // Seek only: text without any punctuation for this long means the decoder fell into an unpunctuated style,
+        // and the previous-text prompt would carry it into every later window. Decode this one without it.
+        const bool reset_context = seek_ && lost_punctuation();
+        if (reset_context) {
+            context.clear();
+        }
         const std::vector<float> samples(audio_.begin() + span.copy_start_sample,
             audio_.begin() + span.copy_start_sample + span.valid_samples);
         if (detect_language_ && language_.empty()) {
             detect_language(samples);
         }
         const bool final_window = span.copy_start_sample + span.valid_samples >= static_cast<int64_t>(audio_.size());
-        const auto decoded = runtime_->transcribe(samples,
-            assets_->prompt(language_, transcription_mode_, context, transcript_), max_tokens_, language_,
-            single_window_ ? 0.0 : (seek_ ? final_window : next_chunk_ + 1 == chunks_.size()) ? 2.0 : 4.0,
-            // A retry of a skipped stretch is checked against the same mode without the previous-text prompt.
-            transcription_mode_ == "verbatimize" ? std::vector<int32_t>{} : gap_cuts_ > 0 ?
-                assets_->prompt(language_, transcription_mode_, "", transcript_) :
-                assets_->prompt(language_, transcription_mode_ == "verbatim" ? "intended" : "verbatim", context),
-            gap_cuts_ > 0);
+        const auto decode = [&](bool short_window) {
+            return runtime_->transcribe(samples,
+                assets_->prompt(language_, transcription_mode_, context, transcript_), max_tokens_, language_,
+                single_window_ ? 0.0 : (seek_ ? final_window : next_chunk_ + 1 == chunks_.size()) ? 2.0 : 4.0,
+                // A retry of a skipped stretch is checked against the same mode without the previous-text prompt.
+                transcription_mode_ == "verbatimize" ? std::vector<int32_t>{} : gap_cuts_ > 0 ?
+                    assets_->prompt(language_, transcription_mode_, "", transcript_) :
+                    assets_->prompt(language_, transcription_mode_ == "verbatim" ? "intended" : "verbatim", context),
+                gap_cuts_ > 0, short_window);
+        };
+        // A retry of a skipped stretch (at most 10 s) runs the encoder on 10 s instead of 30 s; one that runs out
+        // of tokens (usually a loop) is decoded again from the full 30 s encoding, as before.
+        const bool short_retry = seek_ && gap_cuts_ > 0 &&
+            static_cast<size_t>(span.valid_samples) <= CrisperWhisperEncoderDecoderRuntime::kShortWindowSamples;
+        auto decoded = decode(short_retry);
+        std::string encoder_note = short_retry ? " short_encoder=true" : "";
+        if (short_retry && !decoded.reached_eos) {
+            const auto first = decoded;
+            decoded = decode(false);
+            decoded.encoder_ms += first.encoder_ms;
+            decoded.decoder_ms += first.decoder_ms;
+            decoded.decoder_steps += first.decoder_steps;
+            encoder_note = " short_encoder=fallback";
+        }
         const auto & words = decoded.words;
         size_t keep = words.size();
         std::optional<int64_t> next_start;
@@ -295,11 +317,22 @@ private:
                 (span.copy_start_sample + span.valid_samples < static_cast<int64_t>(audio_.size()) && span.valid_samples < window_ ?
                     " clip_sec=" + seconds(span.copy_start_sample + span.valid_samples) : std::string()) +
                 (gap_cut_ >= 0.0 ? " gap_cut_sec=" + seconds(span.copy_start_sample + std::llround(gap_cut_ * 16000)) : std::string()) +
-                (gap_cuts_ > 0 ? " retry=next" : std::string()) : std::string()));
+                (gap_cuts_ > 0 ? " retry=next" : std::string()) + encoder_note +
+                (reset_context ? " context=reset" : std::string()) : std::string()));
         if (next_start) {
             chunks_.push_back(make_span(*next_start, next_limit_));
         }
         ++next_chunk_;
+    }
+    // The last kStyleWords committed words carry no punctuation at all.
+    bool lost_punctuation() const {
+        if (words_.size() < kStyleWords) {
+            return false;
+        }
+        return std::none_of(words_.end() - kStyleWords, words_.end(), [](const std::string & word) {
+            return word.find_first_of(".,!?:;\"") != std::string::npos || word.find("\xE2\x80\xA6") != std::string::npos ||
+                word.find("\xC2\xBB") != std::string::npos;
+        });
     }
     audio::AudioChunkSpan make_span(int64_t start, int64_t limit = -1) const {
         audio::AudioChunkSpan span;
@@ -462,6 +495,7 @@ private:
     int64_t max_tokens_ = 256, hop_ = 416000, window_ = 480000;
     static constexpr double kGapSpeechSec = 2.0;    // speech without words that marks a skipped stretch
     static constexpr double kRetrySec = 10.0;       // ... which is decoded again in windows at most this long
+    static constexpr size_t kStyleWords = 40;       // committed words without punctuation that mean the style broke
     bool seek_ = false, single_window_ = false;
     double gap_cut_ = -1.0;
     int64_t next_limit_ = -1, retried_until_ = -1;

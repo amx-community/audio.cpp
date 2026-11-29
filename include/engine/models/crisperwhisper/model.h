@@ -92,7 +92,13 @@ public:
     CrisperWhisperDecodeResult transcribe(const std::vector<float> & samples,
         const std::vector<int32_t> & prompt, int64_t max_tokens,
         const std::string & language, double recovery_tail_sec = 0.0,
-        const std::vector<int32_t> & sibling_prompt = {}, bool keep_denser_sibling = false);
+        const std::vector<int32_t> & sibling_prompt = {}, bool keep_denser_sibling = false,
+        bool short_window = false);
+    // short_window: audio of at most kShortWindowSamples (10 s) is encoded with a 10 s encoder context, and the
+    // cross-attention cache after it holds the encoder output of silence (encoded once per runtime). The log-mel
+    // features are those of the audio padded to 30 s, as for any window.
+    static constexpr int64_t kShortWindowFrames = 500;
+    static constexpr size_t kShortWindowSamples = kShortWindowFrames * 320;
     // One decoder step after <|startoftranscript|> (openai/whisper detect_language); the encoder
     // output is reused by the next transcribe() of the same samples.
     CrisperWhisperLanguageScores detect_language(const std::vector<float> & samples);
@@ -100,6 +106,7 @@ public:
 private:
     struct Graphs;
     void encode(const std::vector<float> & samples);
+    void encode_short(const std::vector<float> & samples);
     const CrisperWhisperAssets & assets_;
     const CrisperWhisperWeights & weights_;
     core::ExecutionContext & execution_;
@@ -109,6 +116,7 @@ private:
     std::vector<float> encoded_samples_;
     audio::WhisperLogMelFeatures encoded_features_;
     bool encoded_ = false;
+    std::vector<std::vector<uint8_t>> silence_cache_;  // cross-attention key and value per decoder layer for silence
 };
 
 std::shared_ptr<runtime::IVoiceModelLoader> make_crisperwhisper_loader();
