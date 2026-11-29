@@ -5,8 +5,15 @@ with AMX** (Advanced Matrix Extensions: Sapphire Rapids and newer). We run it in
 **Intel Xeon Gold 5412U (Sapphire Rapids, 24 cores, AMX-INT8/BF16) with 256 GB DDR5 and no GPU** — speech recognition
 and TTS for a personal voice assistant.
 
-- **Default branch `amx`** = upstream + a short, linear series of patches; `main` mirrors upstream.
+- **Default branch `amx`** = upstream + a short, linear series of patches; `main` mirrors upstream. Each rebase onto a
+  newer upstream is tagged `amx-<date>-<upstream sha>`; the current base is upstream `4dd866b` (`amx-2026-11-29-4dd866b`).
 - **Every AMX path is opt-in** through an environment variable; without them the build behaves as upstream.
+- **GigaAM-v4 is upstream now.** The port of [ai-sage/GigaAM-v4](https://huggingface.co/ai-sage/GigaAM-v4) (Zapformer
+  encoder, Russian + English, MIT) started here and was merged in [#1434](https://github.com/0xShug0/audio.cpp/pull/1434);
+  the follow-up [#1440](https://github.com/0xShug0/audio.cpp/pull/1440) stores the encoder settings as integer arrays in
+  the GGUF and builds the encoder from framework modules. The fork no longer carries its own copy. GGUFs converted before
+  #1440 do not load and must be re-converted with `tools/gguf/gigaam_asr_convert.py`; the ready GGUFs at
+  [amx-community/GigaAM-v4-GGUF](https://huggingface.co/amx-community/GigaAM-v4-GGUF) are in the new format.
 - The upstream README follows below unchanged.
 
 ## What the fork adds
@@ -17,11 +24,88 @@ and TTS for a personal voice assistant.
 | AMX flash attention | `GGML_FA_AMX=1` | Q·Kᵀ and softmax·V of the tiled CPU flash attention on AMX-BF16 tiles |
 | RoPE memo | `GGML_ROPE_MEMO=1` | caches RoPE sin/cos rows that DiT models recompute in every layer and step |
 | AMX Conv1d for HiFT | `AUDIOCPP_HIFT_AMX=1` | stride-1 Conv1d of the HiFT vocoder on AMX-BF16 tiles, no im2col |
-| **GigaAM-v4** | family `gigaam_asr`, session option `gigaam_asr.head=e2e\|raw`; ready GGUFs: [amx-community/GigaAM-v4-GGUF](https://huggingface.co/amx-community/GigaAM-v4-GGUF) | port of [ai-sage/GigaAM-v4](https://huggingface.co/ai-sage/GigaAM-v4) (Zapformer encoder, Russian + English, MIT); merged upstream in [#1434](https://github.com/0xShug0/audio.cpp/pull/1434) |
-| RNN-T decoder threads | `GIGAAM_ASR_DECODER_THREADS=<n>` (default `min(4, threads)`) | tiny decoder graphs stop paying an OpenMP barrier on every core |
+| GigaAM RNN-T decoder threads | `GIGAAM_ASR_DECODER_THREADS=<n>` (default `min(4, threads)`) | tiny decoder graphs stop paying an OpenMP barrier on every core |
 | Plain Whisper | family `crisperwhisper` with an `openai/whisper-*` checkpoint | runs plain Whisper (e.g. large-v3-turbo) without CrisperWhisper mode tokens |
 | Whisper language detection | `language=auto` (now the default) or no language | one decoder step on the first 30 s picks the language (as `detect_language` in openai/whisper); it is returned in the transcription JSON |
 | Whisper encoder speed | on by default (`crisperwhisper.encoder_attention=flash`, `encoder_gelu=approx_erf`; `explicit` / `exact` for the reference path) | flash attention in the encoder (AMX-BF16 tiles with `GGML_FA_AMX=1`) and a vectorized erf GELU; the cross-attention value cache is kept transposed. Whisper large-v3-turbo q8_0 on 16 threads: 6 s phrase 2.56 s → 1.19 s, 50 min 341 s → 176 s; 0.7 % of words change vs the reference path |
+| Whisper on long recordings | on by default (`audio_chunk_mode=auto`) | each window starts at the last kept word, and speech the decoder jumped over is decoded again; see [below](#whisper-on-long-recordings) |
+
+## Whisper on long recordings
+
+**What was lost.** Upstream `crisperwhisper` cuts a long recording into fixed windows: 30 s with a 4 s overlap, so a new
+window starts every 26 s. When the decoder ends a window early (an end-of-text token after the first sentence or two), the
+rest of that window is never decoded, because the next window already starts 26 s later. Nothing in the output shows it:
+whole passages silently disappear. On a 50 min Russian talk show 7.0 % of the words were in such holes, on a 98 min Russian
+podcast 2.4 %.
+
+**How we count.** A lost word is a word in a run of at least 8 consecutive words that a reference transcript has and ours
+does not (case, punctuation and ё/е ignored). We used two references that do not share our windowing: CrispASR 0.8.37
+(a whisper.cpp-based server with the same large-v3-turbo Q8_0 model) and GigaAM-v4 (a different model, Russian only). On
+the Russian files every hole found against GigaAM-v4 is also found against CrispASR. Whisper large-v3-turbo Q8_0,
+explicit language.
+
+**What we changed** (`audio_chunk_mode=auto`, the default; recordings up to 30 s and `audio_chunk_mode=fixed` keep the
+old code):
+
+1. **Seek from the last kept word**, as `transcribe()` in openai/whisper does with word timestamps: the next window starts
+   where the last word kept from the previous window ends. Words within 1 s of the window edge, words without an alignment
+   and the last word of a window that did not end with end-of-text are left to the next window.
+2. **Decode again what the decoder jumped over.** Seek alone closed most holes but opened new ones. Inside a window the
+   decoder sometimes skips a stretch of speech (a voice-over on top of other sound, a news insert) and goes on with the
+   next sentence, and the aligner pins the first word after the jump to the start of the skipped stretch, so the seek
+   jumps along with it. Now each window is checked for a stretch of at least 2 s with speech energy and no words. Words
+   are kept only up to that stretch (without the word right before it), and the stretch is decoded again in a short window
+   that ends where the words resume, at most 10 s long: once with the previous-text prompt and, if that still gives few
+   words, once without it; the result with more words is kept. Each stretch is retried only once.
+
+**Why not openai's temperature fallback.** The windows that lose speech pass all of its thresholds: average log
+probability −0.35 to −0.48 (threshold −1), compression ratio 0.91 (threshold 2.4), no-speech probability 0.00. We ran the
+reference implementations on the worst place (a 39-word voice-over after 20 s of loud film sound): openai-whisper
+`transcribe()` with greedy decoding and transformers long-form `generate` with the full fallback both keep only 16 of
+the 39 words. The passage is recovered by beam search with 5 beams (the CLI defaults of openai-whisper and faster-whisper,
+38 of 39), by fixed overlapping 30 s chunks (transformers pipeline with `chunk_length_s=30`, 36–38 of 39) and partly by
+VAD (32–33 of 39). On that window beam search was fragile (with a short prompt or no prompt it gave the same wrong line)
+and expensive, and temperature sampling in our re-decode produced junk text, so neither is used.
+
+**Before → after** (lost: words in lost runs of ≥ 8 words; "before" is the previous fork build with fixed windows):
+
+| Recording | vs CrispASR | vs GigaAM-v4 | word edits vs CrispASR | word edits vs GigaAM-v4 |
+|---|---|---|---|---|
+| 5 min Russian | 0 → **0** | 0 → **0** | 3.7 → 4.1 % | 8.1 → 9.2 % |
+| 8 min English podcast | 12 (1.0 %) → **0** | — | 1.8 → 5.5 %¹ | — |
+| 22 min documentary | 46 (1.6 %) → **0** | — | 9.7 → 5.5 % | — |
+| 50 min Russian talk show with news inserts | 465 (7.0 %, 11 places) → **0** | 469 (7.0 %) → **0** | 9.8 → 3.4 % | 12.2 → 5.7 % |
+| 98 min Russian podcast | 363 (2.5 %, 10 places) → **0** | 355 (2.4 %, 8 places) → **0** | 10.9 → 5.1 % | 14.0 → 9.6 % |
+
+- Word edits are word-level edit operations per reference word (as WER, but against another recogniser, not a ground
+  truth). For scale, CrispASR itself against GigaAM-v4: 7.7 %, 5.8 % and 9.8 % on the 5, 50 and 98 min files, so on the
+  long ones the fork is now as close to GigaAM-v4 as CrispASR is (5.7 vs 5.8 %, 9.6 vs 9.8 %).
+- ¹ The English edit rate grew because the fork now transcribes 59 words of the closing segment that CrispASR drops. In
+  the same way, 38 words at the start of the 22 min documentary are speech that CrispASR misses.
+- Duplicated phrases at window joins are gone too: the fixed windows repeated a phrase 10 times on the 22 min file and
+  13 times on the 98 min one; with seek the only repeats left are ones that are really said twice.
+- 119 short clips (up to 45 s) are unchanged: 118 byte for byte, and the one 45 s clip that needs two windows differs by one
+  word.
+
+**What it costs.** Server, whole HTTP request, 16 threads, Xeon Gold 5412U, no GPU:
+
+| Recording | this fork | previous fork build (fixed windows) | CrispASR 0.8.37 |
+|---|---|---|---|
+| 5 min Russian | **16.3 s** | 17.5 s | 26.8 s |
+| 50 min Russian talk show with news inserts | 249 s | **175 s** | 272 s |
+
+The 50 min file needs 170 windows instead of 116 (33 re-decodes and the windows after them); most re-decodes land on
+music or noise and return 0–3 words, but each costs an encoder pass. On the 98 min podcast the number of windows is the
+same as before (226), so the cost depends on the recording: none on plain talk, up to +43 % on edited video with music
+and inserts — still faster than CrispASR.
+
+**Known gaps.**
+- Repetition loops longer than 24 tokens are not caught (the loop check looks at n-grams up to 24 tokens); none occurred
+  on these files.
+- Whisper still writes junk on music: about 10 words on the closing music of the 50 min file, and a short repeated word
+  in loud noise. The previous build and CrispASR write junk there as well.
+- The re-decode does not tell music from speech yet; skipping music-like stretches would cut the extra time on edited
+  video.
 
 ## Numbers (Xeon Gold 5412U, 24 threads, recognition time without model load)
 
