@@ -57,6 +57,16 @@ old code):
    are kept only up to that stretch (without the word right before it), and the stretch is decoded again in a short window
    that ends where the words resume, at most 10 s long: once with the previous-text prompt and, if that still gives few
    words, once without it; the result with more words is kept. Each stretch is retried only once.
+3. **Cheap retries.** A retry runs the encoder on its clip with a 10 s context instead of 30 s; the cross-attention cache
+   after the clip holds the encoder output of silence (encoded once), so the decoder sees the clip followed by silence, as
+   with the zero-padded clip. A retry that runs out of tokens is decoded again from the 30 s encoding. A retry that hears
+   at most 3 words (music, noise) is followed by a retry of the rest of its stretch rather than by a 30 s window.
+   Reusing the encoder output of the window the stretch was found in would cost no encoder pass at all, but it loses
+   voice-over on music that the clip alone recovers (37 words on the 50 min file), so it is not used.
+4. **Punctuation guard.** Whisper can fall into a lower-case style without punctuation, and the previous-text prompt then
+   carries it into every later window (the fixed windows did that for almost half of the 98 min podcast). After 40 committed
+   words without any punctuation, the next window is decoded without the prompt. It never fires on the earlier seek
+   transcripts of these files; with this build it fires twice on the 50 min file.
 
 **Why not openai's temperature fallback.** The windows that lose speech pass all of its thresholds: average log
 probability −0.35 to −0.48 (threshold −1), compression ratio 0.91 (threshold 2.4), no-speech probability 0.00. We ran the
@@ -73,13 +83,13 @@ and expensive, and temperature sampling in our re-decode produced junk text, so 
 |---|---|---|---|---|
 | 5 min Russian | 0 → **0** | 0 → **0** | 3.7 → 4.1 % | 8.1 → 9.2 % |
 | 8 min English podcast | 12 (1.0 %) → **0** | — | 1.8 → 5.5 %¹ | — |
-| 22 min documentary | 46 (1.6 %) → **0** | — | 9.7 → 5.5 % | — |
-| 50 min Russian talk show with news inserts | 465 (7.0 %, 11 places) → **0** | 469 (7.0 %) → **0** | 9.8 → 3.4 % | 12.2 → 5.7 % |
-| 98 min Russian podcast | 363 (2.5 %, 10 places) → **0** | 355 (2.4 %, 8 places) → **0** | 10.9 → 5.1 % | 14.0 → 9.6 % |
+| 22 min documentary | 46 (1.6 %) → **0** | — | 9.7 → 5.2 % | — |
+| 50 min Russian talk show with news inserts | 465 (7.0 %, 11 places) → **0** | 469 (7.0 %) → **0** | 9.8 → 3.2 % | 12.2 → 5.8 % |
+| 98 min Russian podcast | 363 (2.5 %, 10 places) → **0** | 355 (2.4 %, 8 places) → **0** | 10.9 → 5.2 % | 14.0 → 9.7 % |
 
 - Word edits are word-level edit operations per reference word (as WER, but against another recogniser, not a ground
   truth). For scale, CrispASR itself against GigaAM-v4: 7.7 %, 5.8 % and 9.8 % on the 5, 50 and 98 min files, so on the
-  long ones the fork is now as close to GigaAM-v4 as CrispASR is (5.7 vs 5.8 %, 9.6 vs 9.8 %).
+  long ones the fork is now as close to GigaAM-v4 as CrispASR is (5.8 vs 5.8 %, 9.7 vs 9.8 %).
 - ¹ The English edit rate grew because the fork now transcribes 59 words of the closing segment that CrispASR drops. In
   the same way, 38 words at the start of the 22 min documentary are speech that CrispASR misses.
 - Duplicated phrases at window joins are gone too: the fixed windows repeated a phrase 10 times on the 22 min file and
@@ -89,23 +99,27 @@ and expensive, and temperature sampling in our re-decode produced junk text, so 
 
 **What it costs.** Server, whole HTTP request, 16 threads, Xeon Gold 5412U, no GPU:
 
-| Recording | this fork | previous fork build (fixed windows) | CrispASR 0.8.37 |
-|---|---|---|---|
-| 5 min Russian | **16.3 s** | 17.5 s | 26.8 s |
-| 50 min Russian talk show with news inserts | 249 s | **175 s** | 272 s |
+| Recording | this fork | same build, `audio_chunk_mode=fixed` | first seek build (30 s retries) | CrispASR 0.8.37 |
+|---|---|---|---|---|
+| 5 min Russian | 16.6 / 16.4 s | 17.3 / 17.5 s | 16.4 / 16.4 s | 26.8 / 27.1 s |
+| 50 min Russian talk show with news inserts | **217 s** | 177 s | 248 s | 271 s |
 
-The 50 min file needs 170 windows instead of 116 (33 re-decodes and the windows after them); most re-decodes land on
-music or noise and return 0–3 words, but each costs an encoder pass. On the 98 min podcast the number of windows is the
-same as before (226), so the cost depends on the recording: none on plain talk, up to +43 % on edited video with music
-and inserts — still faster than CrispASR.
+The 50 min file needs 166 windows instead of 116 with fixed windows: 32 of them are retries (10 s encoder), the rest are
+the windows thrown away after a skipped stretch and the windows after a retry. Cheap retries cut the extra time against
+fixed windows from 71 s to 40 s. On the 98 min podcast the number of windows is the same as with fixed windows (226),
+so the cost depends on the recording: none on plain talk, about +23 % on edited video with music and inserts — still
+faster than CrispASR. The first 10 minutes of the 50 min file (most of its music and inserts) on a Ryzen 9 5950X with
+14 threads (CLI, AVX2, no AMX): 144 s against 101 s with fixed windows and 188 s with 30 s retries.
 
 **Known gaps.**
 - Repetition loops longer than 24 tokens are not caught (the loop check looks at n-grams up to 24 tokens); none occurred
   on these files.
-- Whisper still writes junk on music: about 10 words on the closing music of the 50 min file, and a short repeated word
-  in loud noise. The previous build and CrispASR write junk there as well.
-- The re-decode does not tell music from speech yet; skipping music-like stretches would cut the extra time on edited
-  video.
+- Whisper still writes junk on music: about 10 words on the closing music of the 50 min file and a short repeated phrase
+  in a jingle; a 10 s retry on closing music can write a longer line of it (24 words at the very end of the 98 min
+  podcast, the 30 s retry wrote 8). The fixed windows and CrispASR write junk there as well.
+- The re-decode does not tell music from speech: cheap log-mel features (spectral flatness, speech-band share, 4 Hz
+  modulation) do not separate voice-over on music from music, so every stretch is still retried. The window in which a
+  stretch is found is still decoded in full and then thrown away after the stretch; that is most of the remaining cost.
 
 ## Numbers (Xeon Gold 5412U, 24 threads, recognition time without model load)
 
