@@ -45,6 +45,12 @@ public:
                 ms = std::stoll(*option);
             }
             stream_context_ = assets_->stream_context(ms);
+        } else if (const auto option =
+                       runtime::find_option(options.options, {"gigaam_asr.future_context_ms", "future_context_ms"})) {
+            // Offline with a future context: the whole input through the chunked (streaming) encoder, as
+            // GigaAMDualASR.transcribe(future_context_ms=...) does; without the option, full context.
+            stream_context_ = assets_->stream_context(std::stoll(*option));
+            offline_chunked_ = true;
         }
         const auto type = assets::parse_tensor_storage_type(
             runtime::find_option(options.options, {"gigaam_asr.weight_type", "weight_type"}).value_or("native"));
@@ -87,9 +93,12 @@ public:
         const auto mono = audio::convert_interleaved_audio_to_mono_linear_resampled(
             audio_input.samples, audio_input.sample_rate, audio_input.channels, 16000);
         const auto mode = audio::parse_audio_chunk_mode(request.options);
-        const float seconds = audio::parse_audio_chunk_seconds_override(request.options).value_or(25.0f);
-        if (!std::isfinite(seconds) || seconds < 0.02f || seconds > 25.0f) {
-            throw std::runtime_error("GigaAM audio_chunk_duration_sec must be between 0.02 and 25");
+        // GigaAM-v4 long-form segments are up to 30 s (modeling_gigaam LONGFORM_THRESHOLD); v3 keeps 25 s.
+        const float max_seconds = assets_->zapformer ? 30.0f : 25.0f;
+        const float seconds = audio::parse_audio_chunk_seconds_override(request.options).value_or(max_seconds);
+        if (!std::isfinite(seconds) || seconds < 0.02f || seconds > max_seconds) {
+            throw std::runtime_error("GigaAM audio_chunk_duration_sec must be between 0.02 and " +
+                std::to_string(static_cast<int>(max_seconds)));
         }
         const auto chunk_samples = static_cast<int64_t>(seconds * 16000);
         std::vector<runtime::TimeSpan> chunks;
@@ -143,7 +152,8 @@ public:
             }
             frontend_ms += prepared.second;
             const auto & features = prepared.first;
-            const auto decoded = runtime_->transcribe(features, timestamps);
+            const auto decoded = offline_chunked_ ? transcribe_chunked(features, timestamps)
+                                                  : runtime_->transcribe(features, timestamps);
             encoder_ms += decoded.encoder_ms;
             inference_ms += decoded.inference_ms;
             const auto text = assets_->decode(decoded.ids, head_);
@@ -525,6 +535,30 @@ private:
         commit_word();
     }
 
+    // One offline chunk through the streaming encoder: a fresh stream, every encoder chunk, the rest as final.
+    GigaAMDecodedTokens transcribe_chunked(const audio::AudioTensor & mel, bool timestamps) {
+        const int64_t mels = mel.shape.at(1), frames = mel.shape.at(2);
+        std::vector<float> time_major(static_cast<size_t>(mels * frames));
+        for (int64_t t = 0; t < frames; ++t) {
+            for (int64_t m = 0; m < mels; ++m) {
+                time_major[static_cast<size_t>(t * mels + m)] = mel.values[static_cast<size_t>(m * frames + t)];
+            }
+        }
+        runtime_->stream_begin(stream_context_.encoder);
+        GigaAMDecodedTokens out;
+        const int64_t size = 4 * stream_context_.encoder.chunk;
+        for (int64_t offset = 0; offset < frames; offset += size) {
+            const auto part = runtime_->stream_chunk(
+                time_major.data() + offset * mels, std::min(size, frames - offset), timestamps);
+            out.ids.insert(out.ids.end(), part.ids.begin(), part.ids.end());
+            out.frames.insert(out.frames.end(), part.frames.begin(), part.frames.end());
+            out.encoder_frames += part.encoder_frames;
+            out.encoder_ms += part.encoder_ms;
+            out.inference_ms += part.inference_ms;
+        }
+        return out;
+    }
+
     static constexpr size_t kVadWindow = 512;  // 32 ms at 16 kHz, the Silero streaming window
 
 private:
@@ -569,6 +603,7 @@ private:
     int64_t stream_segments_ = 0;
     int64_t stream_endpoint_ms_ = 0, stream_vad_endpoint_ms_ = 0;
     bool stream_timestamps_ = false;
+    bool offline_chunked_ = false;
     double stream_frontend_ms_ = 0.0;
     std::unique_ptr<runtime::ILoadedVoiceModel> stream_vad_model_;
     std::unique_ptr<runtime::IVoiceTaskSession> stream_vad_session_;
