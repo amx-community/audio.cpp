@@ -4,7 +4,6 @@
 
 #include "engine/framework/modules/activation_modules.h"
 #include "engine/framework/modules/attention/scaled_dot_product_attention.h"
-#include "engine/framework/modules/positional_modules.h"
 #include "engine/framework/modules/primitive_modules.h"
 #include "engine/framework/modules/structural_modules.h"
 
@@ -100,6 +99,22 @@ TensorValue first_frames_4d(core::ModuleBuildContext & ctx, const TensorValue & 
     return wrap(view, {1, count, x.shape.dims[2], x.shape.dims[3]});
 }
 
+// RoPE with the checkpoint's tables (apply_rope in modeling_gigaam): y[2i] = x[2i] cos - x[2i+1] sin and
+// y[2i+1] = x[2i+1] cos + x[2i] sin, written as y = x * C + swap(x) * S with rows of C = (c0, c0, c1, c1, ...) and
+// S = (-s0, s0, -s1, s1, ...) gathered at `positions`; swap(x) exchanges the two elements of each pair (a permutation
+// matrix, exact in F32). x is [1, n, heads, head_dim].
+TensorValue rope_from_tables(core::ModuleBuildContext & ctx, const TensorValue & x, const TensorValue & positions,
+    const ZapformerWeights & weights) {
+    ggml_context * g = ctx.ggml;
+    const int64_t n = x.shape.dims[1], heads = x.shape.dims[2], dim = x.shape.dims[3];
+    ggml_tensor * t = ggml_cont_3d(g, x.tensor, dim, heads, n);
+    ggml_tensor * swapped = ggml_mul_mat(g, weights.rope_swap.tensor, t);
+    ggml_tensor * c = ggml_reshape_3d(g, ggml_get_rows(g, weights.rope_cos.tensor, positions.tensor), dim, 1, n);
+    ggml_tensor * s = ggml_reshape_3d(g, ggml_get_rows(g, weights.rope_sin.tensor, positions.tensor), dim, 1, n);
+    ggml_tensor * y = ggml_add(g, ggml_mul(g, t, c), ggml_mul(g, swapped, s));
+    return wrap(ggml_reshape_4d(g, y, dim, heads, n, 1), {1, n, heads, dim});
+}
+
 struct LayerContext {
     int64_t frames = 0;        // frames of this stack (padded)
     int64_t valid_frames = 0;  // keys/values and averaged frames
@@ -108,7 +123,8 @@ struct LayerContext {
 };
 
 TensorValue build_layer(core::ModuleBuildContext & ctx, const TensorValue & x0, const LayerContext & lc,
-    const ZapformerStackConfig & c, const ZapformerLayerWeights & w, const ZapformerConfig & config) {
+    const ZapformerStackConfig & c, const ZapformerLayerWeights & w, const ZapformerConfig & config,
+    const ZapformerWeights & weights) {
     using namespace modules;
     const int64_t d = c.dim, heads = c.heads, qd = c.query_head_dim, vd = c.value_head_dim;
     const int64_t hidden = d * c.feedforward_multiple;
@@ -121,9 +137,8 @@ TensorValue build_layer(core::ModuleBuildContext & ctx, const TensorValue & x0, 
     auto qk = linear(ctx, norm.build(ctx, x0, w.attention_norm), w.qk, d, 2 * heads * qd);
     auto q = core::reshape_tensor(ctx, columns(ctx, qk, 0, heads * qd), TensorShape::from_dims({1, n, heads, qd}));
     auto k = core::reshape_tensor(ctx, columns(ctx, qk, heads * qd, heads * qd), TensorShape::from_dims({1, n, heads, qd}));
-    const RoPEModule rope({qd, GGML_ROPE_TYPE_NORMAL, config.rope_theta});
-    q = rope.build(ctx, q, lc.positions);
-    k = rope.build(ctx, k, lc.positions);
+    q = rope_from_tables(ctx, q, lc.positions, weights);
+    k = rope_from_tables(ctx, k, lc.positions, weights);
     auto vg = linear(ctx, x, w.vg, d, 3 * heads * vd);
     auto v = MulModule().build(ctx, columns(ctx, vg, 0, heads * vd),
         SigmoidModule().build(ctx, columns(ctx, vg, heads * vd, heads * vd)));
@@ -193,6 +208,32 @@ int64_t ZapformerConfig::max_downsampling() const {
 
 int64_t ZapformerConfig::frontend_bins() const {
     return ((features - 1) / 2 - 1) / 2;
+}
+
+int64_t zapformer_rope_rows(const ZapformerConfig & config) {
+    return config.max_seq_len;
+}
+
+// RoPETable in modeling_gigaam: inv_freq = 1 / theta^(2i / dim), angles t * inv_freq, all in F32; the checkpoint stores
+// cos and sin of them as F16, which is what its forward pass uses. Rows [max_seq_len, dim]: cos table (c0, c0, c1, c1,
+// ...), sine table (-s0, s0, -s1, s1, ...), see rope_from_tables.
+std::vector<float> zapformer_rope_table(const ZapformerConfig & config, bool sine) {
+    const int64_t dim = config.stacks.at(0).query_head_dim, half = dim / 2, rows = zapformer_rope_rows(config);
+    std::vector<float> inv(static_cast<size_t>(half));
+    for (int64_t i = 0; i < half; ++i) {
+        inv[static_cast<size_t>(i)] =
+            1.0f / std::pow(config.rope_theta, static_cast<float>(2 * i) / static_cast<float>(dim));
+    }
+    std::vector<float> out(static_cast<size_t>(rows * dim));
+    for (int64_t t = 0; t < rows; ++t) {
+        for (int64_t i = 0; i < half; ++i) {
+            const float angle = static_cast<float>(t) * inv[static_cast<size_t>(i)];
+            const float value = ggml_fp16_to_fp32(ggml_fp32_to_fp16(sine ? std::sin(angle) : std::cos(angle)));
+            out[static_cast<size_t>(t * dim + 2 * i)] = sine ? -value : value;
+            out[static_cast<size_t>(t * dim + 2 * i + 1)] = value;
+        }
+    }
+    return out;
 }
 
 int64_t zapformer_encoder_frames(int64_t mel_frames) {
@@ -270,6 +311,10 @@ core::TensorValue build_zapformer_encoder(
         const auto h = proj_scale.build(ctx, linear(ctx, x, w.proj, embed * ds, c.dim));
         auto bypass = ScaleBiasModule({w.residual_scales.at(0), 0.0f}).build(ctx, h);
         x = ScaleBiasModule({w.input_scale, 0.0f}).build(ctx, h);
+        if (n > weights.rope_cos.shape.dims[0]) {
+            throw std::runtime_error("GigaAM Zapformer input is longer than the checkpoint's RoPE tables (max_seq_len " +
+                std::to_string(weights.rope_cos.shape.dims[0]) + " frames); split it into chunks");
+        }
         LayerContext lc;
         lc.frames = n;
         // valid[::ds]: with ds > 1 every kept frame is real, because the padding is shorter than ds.
@@ -279,7 +324,7 @@ core::TensorValue build_zapformer_encoder(
         lc.valid = ds == 1 && has_padding ? &inputs.valid : nullptr;
         for (size_t i = 0; i < w.layers.size(); ++i) {
             const auto & layer = w.layers[i];
-            x = build_layer(ctx, x, lc, c, layer, config);
+            x = build_layer(ctx, x, lc, c, layer, config, weights);
             if (layer.film) {
                 x = apply_film(ctx, x, inputs.language, *layer.film);
             }
@@ -333,7 +378,7 @@ ggml_tensor * rows(core::ModuleBuildContext & ctx, ggml_tensor * t, int64_t star
 
 TensorValue build_stream_layer(core::ModuleBuildContext & ctx, ZapformerStreamGraph & g, const TensorValue & x0,
     const ZapformerStreamStackInputs & in, int64_t cache_frames, const ZapformerStackConfig & c,
-    const ZapformerLayerWeights & w, const ZapformerConfig & config) {
+    const ZapformerLayerWeights & w, const ZapformerConfig & config, const ZapformerWeights & weights) {
     using namespace modules;
     const int64_t d = c.dim, heads = c.heads, qd = c.query_head_dim, vd = c.value_head_dim;
     const int64_t hidden = d * c.feedforward_multiple;
@@ -355,9 +400,8 @@ TensorValue build_stream_layer(core::ModuleBuildContext & ctx, ZapformerStreamGr
     auto k = core::reshape_tensor(ctx,
         wrap(extend_history(ctx, g, key_cache, columns(ctx, qk, heads * qd, heads * qd).tensor), {1, history, heads * qd}),
         TensorShape::from_dims({1, history, heads, qd}));
-    const RoPEModule rope({qd, GGML_ROPE_TYPE_NORMAL, config.rope_theta});
-    q = rope.build(ctx, q, in.query_positions);
-    k = rope.build(ctx, k, in.key_positions);
+    q = rope_from_tables(ctx, q, in.query_positions, weights);
+    k = rope_from_tables(ctx, k, in.key_positions, weights);
     auto vg = linear(ctx, x, w.vg, d, 3 * heads * vd);
     auto v_new = MulModule().build(ctx, columns(ctx, vg, 0, heads * vd),
         SigmoidModule().build(ctx, columns(ctx, vg, heads * vd, heads * vd)));
@@ -537,7 +581,7 @@ ZapformerStreamGraph build_zapformer_stream_encoder(
         x = ScaleBiasModule({w.input_scale, 0.0f}).build(ctx, h);
         for (size_t i = 0; i < w.layers.size(); ++i) {
             const auto & layer = w.layers[i];
-            x = build_stream_layer(ctx, g, x, g.stacks.back(), cache_frames, c, layer, config);
+            x = build_stream_layer(ctx, g, x, g.stacks.back(), cache_frames, c, layer, config, weights);
             if (layer.film) {
                 x = apply_film(ctx, x, g.language, *layer.film);
             }
