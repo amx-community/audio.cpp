@@ -12,9 +12,11 @@
 #include <ggml-alloc.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <numeric>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace engine::models::gigaam_asr {
 namespace {
@@ -95,7 +97,7 @@ struct GigaAMRuntime::Impl {
     struct Decoder {
         std::unique_ptr<Graph> predictor, joint;
         TensorValue label, has_label, hidden, cell, next_hidden, next_cell, prediction;
-        TensorValue joint_frame, joint_prediction, next_label;
+        TensorValue joint_frame, joint_prediction, next_label, logits;
         const GigaAMHead * spec = nullptr;  // vocabulary and sizes of this head
     };
     std::vector<Decoder> head_decoders;
@@ -215,18 +217,34 @@ struct GigaAMRuntime::Impl {
         const int64_t classes = spec.classes;
         auto logits = modules::LinearModule({embed, classes, true}).build(ctx, x, ctc);
         logits = core::reshape_tensor(ctx, logits, TensorShape::from_dims({frames, classes}));
-        return core::wrap_tensor(ggml_argmax(ctx.ggml, logits.tensor), TensorShape::from_dims({frames}), GGML_TYPE_I32);
+        auto labels = core::wrap_tensor(ggml_argmax(ctx.ggml, logits.tensor), TensorShape::from_dims({frames}), GGML_TYPE_I32);
+        ggml_set_output(logits.tensor);  // read back for token confidences
+        ctc_logits[labels.tensor] = logits.tensor;
+        return labels;
+    }
+    mutable std::unordered_map<const ggml_tensor *, ggml_tensor *> ctc_logits;  // CTC labels -> their logits
+
+    // Softmax probability of `token` in a row of logits.
+    static float token_probability(const float * logits, int64_t classes, int32_t token) {
+        const float top = *std::max_element(logits, logits + classes);
+        double sum = 0.0;
+        for (int64_t c = 0; c < classes; ++c) sum += std::exp(static_cast<double>(logits[c] - top));
+        return static_cast<float>(std::exp(static_cast<double>(logits[token] - top)) / sum);
     }
 
     // Greedy CTC over `steps` labels, continuing from `previous` (the last label of the stream so far, blank at the
     // start), as CTCGreedyDecoding.decode_labels with a stream state.
     static void decode_ctc(const int32_t * labels, int64_t steps, int32_t blank, int64_t frame_offset,
-        bool timestamps, int32_t & previous, std::vector<int32_t> & ids, std::vector<int64_t> & frames) {
+        bool timestamps, int32_t & previous, std::vector<int32_t> & ids, std::vector<int64_t> & frames,
+        const float * logits, int64_t classes, std::vector<float> & probs) {
         for (int64_t t = 0; t < steps; ++t) {
             const int32_t label = labels[t];
             if (label != blank && label != previous) {
                 ids.push_back(label);
-                if (timestamps) frames.push_back(frame_offset + t);
+                if (timestamps) {
+                    frames.push_back(frame_offset + t);
+                    if (logits != nullptr) probs.push_back(token_probability(logits + t * classes, classes, label));
+                }
             }
             previous = label;
         }
@@ -254,11 +272,17 @@ struct GigaAMRuntime::Impl {
         // Every head's output is packed row after row: RNN-T joint projections, or CTC labels.
         std::vector<const TensorValue *> outputs{&encoder.encoded};
         for (const auto & t : encoder.extra_encoded) outputs.push_back(&t);
-        std::vector<std::vector<float>> projected;
+        std::vector<std::vector<float>> projected, logits;  // logits: CTC, only with timestamps (confidences)
         std::vector<std::vector<int32_t>> labels;
+        bool timestamps = false;
+        for (const auto & row : rows) timestamps |= row.timestamps;
         for (const auto * t : outputs) {
-            if (assets.rnnt) projected.push_back(core::read_tensor_f32(t->tensor));
-            else labels.push_back(core::read_tensor_i32(t->tensor));
+            if (assets.rnnt) {
+                projected.push_back(core::read_tensor_f32(t->tensor));
+            } else {
+                labels.push_back(core::read_tensor_i32(t->tensor));
+                logits.push_back(timestamps ? core::read_tensor_f32(ctc_logits.at(t->tensor)) : std::vector<float>{});
+            }
         }
         std::vector<GigaAMDecodedTokens> results(rows.size());
         int64_t offset = 0;  // in encoder frames
@@ -271,14 +295,16 @@ struct GigaAMRuntime::Impl {
             for (size_t h = 0; h < outputs.size(); ++h) {
                 auto & ids = h == 0 ? result.ids : result.extra_heads[h - 1].ids;
                 auto & frames = h == 0 ? result.frames : result.extra_heads[h - 1].frames;
+                auto & probs = h == 0 ? result.probs : result.extra_heads[h - 1].probs;
                 if (assets.rnnt) {
                     decode_frames(head_decoders[h], projected[h].data() + offset * head_decoders[h].spec->joint_hidden,
-                        result.encoder_frames, 0, rows[i].timestamps, ids, frames);
+                        result.encoder_frames, 0, rows[i].timestamps, ids, frames, probs);
                 } else {
                     const size_t index = h == 0 ? weights.head : weights.extra_heads[h - 1].head;
-                    decode_ctc(labels[h].data() + offset, result.encoder_frames,
-                        static_cast<int32_t>(assets.heads.at(index).classes - 1), 0, rows[i].timestamps,
-                        ctc_previous[h], ids, frames);
+                    const int64_t classes = assets.heads.at(index).classes;
+                    decode_ctc(labels[h].data() + offset, result.encoder_frames, static_cast<int32_t>(classes - 1), 0,
+                        rows[i].timestamps, ctc_previous[h], ids, frames,
+                        rows[i].timestamps ? logits[h].data() + offset * classes : nullptr, classes, probs);
                 }
             }
             offset += zapformer_padded_frames(assets.zapformer_encoder, lengths[i]);
@@ -360,6 +386,8 @@ struct GigaAMRuntime::Impl {
         x = modules::ReluModule().build(ctx, x);
         x = modules::LinearModule({h.joint_hidden, h.classes, true}).build(ctx, x, w.joint_output);
         d.next_label = core::wrap_tensor(ggml_argmax(ctx.ggml, x.tensor), TensorShape::from_dims({1}), GGML_TYPE_I32);
+        d.logits = x;
+        ggml_set_output(d.logits.tensor);  // read back for token confidences
         d.joint->output(d.next_label);
         d.joint->allocate();
     }
@@ -382,8 +410,9 @@ struct GigaAMRuntime::Impl {
     // Greedy RNN-T over `steps` projected encoder frames, continuing the decoder state; frames are reported
     // from `frame_offset`.
     void decode_frames(Decoder & d, const float * projected, int64_t steps, int64_t frame_offset, bool timestamps,
-        std::vector<int32_t> & ids, std::vector<int64_t> & frames) {
+        std::vector<int32_t> & ids, std::vector<int64_t> & frames, std::vector<float> & probs) {
         const auto & h = *d.spec;
+        std::vector<float> logits(static_cast<size_t>(h.classes));
         const int32_t blank = static_cast<int32_t>(h.classes - 1);
         for (int64_t t = 0; t < steps; ++t) {
             core::write_tensor_f32(d.joint_frame, projected + t * h.joint_hidden,
@@ -396,7 +425,13 @@ struct GigaAMRuntime::Impl {
                     break;
                 }
                 ids.push_back(token);
-                if (timestamps) frames.push_back(frame_offset + t);
+                if (timestamps) {
+                    frames.push_back(frame_offset + t);
+                    if (assets.zapformer) {
+                        ggml_backend_tensor_get(d.logits.tensor, logits.data(), 0, logits.size() * sizeof(float));
+                        probs.push_back(token_probability(logits.data(), h.classes, token));
+                    }
+                }
                 // Blank transitions leave the predictor state untouched.
                 ggml_backend_tensor_copy(d.next_hidden.tensor, d.hidden.tensor);
                 ggml_backend_tensor_copy(d.next_cell.tensor, d.cell.tensor);
@@ -422,24 +457,29 @@ struct GigaAMRuntime::Impl {
         if (!assets.rnnt) {
             result.extra_heads.resize(extra.size());
             const auto run = [&](const TensorValue & labels, size_t index, size_t head_index, std::vector<int32_t> & ids,
-                                 std::vector<int64_t> & frames) {
-                decode_ctc(core::read_tensor_i32(labels.tensor).data(), steps,
-                    static_cast<int32_t>(assets.heads.at(head_index).classes - 1),
-                    frame_offset, timestamps, ctc_previous[index], ids, frames);
+                                 std::vector<int64_t> & frames, std::vector<float> & probs) {
+                const int64_t classes = assets.heads.at(head_index).classes;
+                std::vector<float> logits;
+                if (timestamps) logits = core::read_tensor_f32(ctc_logits.at(labels.tensor));
+                decode_ctc(core::read_tensor_i32(labels.tensor).data(), steps, static_cast<int32_t>(classes - 1),
+                    frame_offset, timestamps, ctc_previous[index], ids, frames, timestamps ? logits.data() : nullptr,
+                    classes, probs);
             };
-            run(primary, 0, weights.head, result.ids, result.frames);
+            run(primary, 0, weights.head, result.ids, result.frames, result.probs);
             for (size_t i = 0; i < extra.size(); ++i) {
-                run(extra[i], i + 1, weights.extra_heads[i].head, result.extra_heads[i].ids, result.extra_heads[i].frames);
+                run(extra[i], i + 1, weights.extra_heads[i].head, result.extra_heads[i].ids, result.extra_heads[i].frames,
+                    result.extra_heads[i].probs);
             }
             return;
         }
         const auto projected = core::read_tensor_f32(primary.tensor);
-        decode_frames(head_decoders[0], projected.data(), steps, frame_offset, timestamps, result.ids, result.frames);
+        decode_frames(head_decoders[0], projected.data(), steps, frame_offset, timestamps, result.ids, result.frames,
+            result.probs);
         result.extra_heads.resize(extra.size());
         for (size_t i = 0; i < extra.size(); ++i) {
             const auto values = core::read_tensor_f32(extra[i].tensor);
             decode_frames(head_decoders[i + 1], values.data(), steps, frame_offset, timestamps,
-                result.extra_heads[i].ids, result.extra_heads[i].frames);
+                result.extra_heads[i].ids, result.extra_heads[i].frames, result.extra_heads[i].probs);
         }
     }
 
