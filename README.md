@@ -33,6 +33,36 @@ and TTS for a personal voice assistant.
 | Whisper language detection | `language=auto` (now the default) or no language | one decoder step on the first 30 s picks the language (as `detect_language` in openai/whisper); it is returned in the transcription JSON |
 | Whisper encoder speed | on by default (`crisperwhisper.encoder_attention=flash`, `encoder_gelu=approx_erf`; `explicit` / `exact` for the reference path) | flash attention in the encoder (AMX-BF16 tiles with `GGML_FA_AMX=1`) and a vectorized erf GELU; the cross-attention value cache is kept transposed. Whisper large-v3-turbo q8_0 on 16 threads: 6 s phrase 2.56 s → 1.19 s, 50 min 341 s → 176 s; 0.7 % of words change vs the reference path |
 | Whisper on long recordings | on by default (`audio_chunk_mode=auto`) | each window starts at the last kept word, and speech the decoder jumped over is decoded again; see [below](#whisper-on-long-recordings) |
+| GigaEdge TTS (experimental, branch `gigaedge-tts` only) | family `gigaedge_tts` | Russian VITS with BERT prosody (two voices); matches the vendor SDK, but too slow to be worth contributing yet; see [below](#gigaedge-tts-experimental) |
+
+## GigaEdge TTS (experimental)
+
+**Verdict: works and matches the vendor SDK, but it is too slow to be worth contributing.** It lives only on the
+`gigaedge-tts` branch of this fork, not on `amx`, and will not be offered upstream until the vocoder is faster.
+
+- Port of the GigaEdge TTS checkpoint (Russian VITS with BERT prosody features, two fixed voices, MIT): the whole acoustic
+  path on ggml (BERT, text encoder, duration predictor, flow and the HiFi-GAN decoder in the SDK's streaming windows) and the
+  SDK's text stage (normalization, stress, homographs; MIT, attributed in `sdk/NOTICE`) with its three text networks on ggml.
+- Parity with the vendor SDK: durations 2228/2228 per voice, audio correlation ≥ 0.999998 end to end on 24 phrases; the text
+  stage gives the same stressed text on 462/462 sentences without its networks and 445/462 with them (the rest are homograph
+  decisions near the 0.9 threshold, where the SDK's own int8 ONNX build is not stable).
+- The two share-alike (CC BY-SA) dictionaries of the SDK (`yo.dict`, `morph.dict`) are never embedded in GGUF; the runtime reads
+  them from the downloaded model folder (`text_data_path`). Without them 4/462 sentences differ (no «ё», weaker numeral agreement).
+- Stress can be forced in the input with `+` before the stressed vowel, as in the SDK.
+
+Speed, 71.5 s of audio, Xeon Gold 5412U (time to synthesize / audio length; lower is better):
+
+| threads | this port | vendor SDK (ONNX Runtime) |
+|---|---|---|
+| 1 | 0.46 | 0.13 |
+| 4 | 0.28 | 0.09 |
+| 16 | 0.21 | 0.34 |
+| 1 core, 1 GB limit | 0.48 | 0.13 |
+
+Real time everywhere, peak RSS 0.54 GB, but 3–3.5× slower than the SDK on 1–4 threads (2.7× on an AVX2-only Ryzen). About 97 %
+of the time is the flow and the decoder: narrow (8–32 channel) dilated 1-D convolutions over thousands of samples, where
+im2col and padding copies cost more than the arithmetic. The next step is a 1-D convolution without im2col (the CosyVoice
+vocoder has the same bottleneck).
 
 ## GigaAM-v4
 
