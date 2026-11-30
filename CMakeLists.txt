@@ -2383,6 +2383,7 @@ audiocpp_add_model(gigaam_asr
         src/models/gigaam_asr/hotwords.cpp
         src/models/gigaam_asr/weights.cpp
         src/models/gigaam_asr/runtime.cpp
+        src/models/gigaam_asr/vad.cpp
         src/models/gigaam_asr/zapformer.cpp
         src/models/gigaam_asr/session.cpp
     INCLUDES
