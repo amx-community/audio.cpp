@@ -73,6 +73,21 @@
         "default": "auto"
       },
       {
+        "name": "hotwords",
+        "type": "string",
+        "description": "RNN-T checkpoints with a SentencePiece vocabulary: words or phrases to favor (comma, semicolon or newline separated, or a JSON list of strings or {word, spoken} objects), as Phonon-2's hotwords. Without the option the request text (the server's prompt) is used.",
+        "required": false
+      },
+      {
+        "name": "hotwords_score",
+        "type": "float",
+        "description": "Bonus per matched hotword piece added to the joint logits.",
+        "required": false,
+        "min": 0,
+        "max": 100,
+        "default": 2
+      },
+      {
         "name": "timestamp_unit",
         "type": "enum",
         "description": "With return_timestamps: word timestamps (default) or one entry per decoder token at its emission frame (40 ms; for SentencePiece heads a leading space marks a word start).",
