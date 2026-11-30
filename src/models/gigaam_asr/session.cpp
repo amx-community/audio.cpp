@@ -787,8 +787,8 @@ private:
         return out;
     }
 
-    static constexpr size_t kVadWindow = 512;
-    static constexpr size_t kGigaAMVadHop = 2560;  // 160 ms  // 32 ms at 16 kHz, the Silero streaming window
+    static constexpr size_t kVadWindow = 512;  // 32 ms at 16 kHz, the Silero streaming window
+    static constexpr size_t kGigaAMVadHop = 2560;  // 160 ms
 
 private:
     // gigaam_asr.vad_model_path as GigaAM's own VAD, or nullptr for another VAD family (Silero and others).
