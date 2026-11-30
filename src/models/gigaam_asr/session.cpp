@@ -3,6 +3,7 @@
 #include "engine/framework/audio/chunking.h"
 #include "engine/framework/audio/conversion.h"
 #include "engine/framework/audio/streaming_resampler.h"
+#include "engine/framework/io/json.h"
 #include "engine/framework/io/text.h"
 #include "engine/framework/runtime/options.h"
 #include "engine/framework/runtime/registry.h"
@@ -55,8 +56,19 @@ public:
         const auto type = assets::parse_tensor_storage_type(
             runtime::find_option(options.options, {"gigaam_asr.weight_type", "weight_type"}).value_or("native"));
         const auto head = runtime::find_option(options.options, {"gigaam_asr.head", "head"}).value_or("e2e");
-        head_ = assets_->head_index(head);
-        weights_ = load_gigaam_weights(*assets_, execution_context(), type, head_);
+        if (head == "both") {
+            // GigaAM-v4: e2e as the transcript, the other heads from the same encoder pass in custom_schema_output.
+            if (assets_->head_names.size() < 2) {
+                throw std::runtime_error("GigaAM head=both needs a checkpoint with several heads (GigaAM-v4)");
+            }
+            head_ = assets_->head_index("e2e");
+            for (size_t i = 0; i < assets_->head_names.size(); ++i) {
+                if (i != head_) extra_heads_.push_back(i);
+            }
+        } else {
+            head_ = assets_->head_index(head);
+        }
+        weights_ = load_gigaam_weights(*assets_, execution_context(), type, head_, extra_heads_);
         runtime_ = std::make_unique<GigaAMRuntime>(*assets_, *weights_, execution_context());
     }
 
@@ -130,6 +142,8 @@ public:
         }
         runtime::TaskResult result;
         result.text_output = runtime::Transcript{"", ""};
+        std::vector<std::string> extra_texts(extra_heads_.size());
+        std::vector<std::vector<runtime::WordTimestamp>> extra_words(extra_heads_.size());
         debug::trace_log_scalar("gigaam_asr.audio_chunk_count", static_cast<int64_t>(chunks.size()));
         const auto extract_chunk = [&](size_t index) {
             const auto & span = chunks[index];
@@ -168,12 +182,23 @@ public:
                      0.0f,
                      text});
             }
+            const double frame_samples = static_cast<double>(span.end_sample - span.start_sample) / decoded.encoder_frames;
             if (timestamps) {
                 append_words(decoded.ids, decoded.frames, decoded.ids.size(), static_cast<double>(span.start_sample),
-                    static_cast<double>(span.end_sample - span.start_sample) / decoded.encoder_frames, sample_ratio,
-                    result.word_timestamps);
+                    frame_samples, sample_ratio, result.word_timestamps, head_);
+            }
+            for (size_t i = 0; i < extra_heads_.size(); ++i) {
+                const auto & part = decoded.extra_heads.at(i);
+                const auto extra = assets_->decode(part.ids, extra_heads_[i]);
+                if (!extra_texts[i].empty() && !extra.empty()) extra_texts[i] += ' ';
+                extra_texts[i] += extra;
+                if (timestamps) {
+                    append_words(part.ids, part.frames, part.ids.size(), static_cast<double>(span.start_sample),
+                        frame_samples, sample_ratio, extra_words[i], extra_heads_[i]);
+                }
             }
         }
+        attach_extra_heads(result, extra_texts, extra_words, timestamps);
         debug::timing_log_scalar("gigaam_asr.frontend_ms", frontend_ms);
         debug::timing_log_scalar("gigaam_asr.encoder_ms", encoder_ms);
         debug::timing_log_scalar("gigaam_asr.inference_ms", inference_ms);
@@ -212,6 +237,9 @@ protected:
         stream_committed_words_.clear();
         stream_vad_pending_.clear();
         stream_speech_segments_.clear();
+        stream_extra_.clear();
+        stream_extra_text_.assign(extra_heads_.size(), "");
+        stream_extra_words_.assign(extra_heads_.size(), {});
         stream_endpoint_ms_ = 0;
         stream_resampler_.reset();
         stream_source_rate_ = 0;
@@ -255,6 +283,8 @@ protected:
         }
         publish_stream(true, std::move(metadata));
         result.speech_segments = stream_speech_segments_;
+        commit_extra_heads();
+        attach_extra_heads(result, stream_extra_text_, stream_extra_words_, stream_timestamps_);
         auto times = stream_chunk_ms_;
         std::sort(times.begin(), times.end());
         const auto quantile = [&](double q) {
@@ -369,6 +399,7 @@ private:
                 end = std::min<int64_t>(end, std::llround(static_cast<double>(stream_received_) * stream_source_rate_ / 16000.0));
             }
         }
+        commit_extra_heads();
         stream_samples_.clear();  // less than one STFT window, dropped by flush() as well
         stream_mel_.clear();
         stream_ids_.clear();
@@ -450,6 +481,13 @@ private:
             stream_chunk_ms_.push_back(result.inference_ms);
             debug::trace_log_scalar("gigaam_asr.stream.chunk_ms", result.inference_ms);
             stream_ids_.insert(stream_ids_.end(), result.ids.begin(), result.ids.end());
+            stream_extra_.resize(result.extra_heads.size());
+            for (size_t i = 0; i < result.extra_heads.size(); ++i) {
+                stream_extra_[i].ids.insert(stream_extra_[i].ids.end(), result.extra_heads[i].ids.begin(),
+                    result.extra_heads[i].ids.end());
+                stream_extra_[i].frames.insert(stream_extra_[i].frames.end(), result.extra_heads[i].frames.begin(),
+                    result.extra_heads[i].frames.end());
+            }
             stream_frames_.insert(stream_frames_.end(), result.frames.begin(), result.frames.end());
             offset += static_cast<size_t>(frames * mels);
             decoded = true;
@@ -458,17 +496,64 @@ private:
         return decoded;
     }
 
-    std::string piece_text(int32_t id) const {
-        const auto & pieces = assets_->pieces_for(head_);
+    // The other heads of head=both: the current segment's tokens into the committed text and words.
+    void commit_extra_heads() {
+        for (size_t i = 0; i < stream_extra_.size() && i < extra_heads_.size(); ++i) {
+            const auto text = assets_->decode(stream_extra_[i].ids, extra_heads_[i]);
+            if (!stream_extra_text_[i].empty() && !text.empty()) stream_extra_text_[i] += ' ';
+            stream_extra_text_[i] += text;
+            if (stream_timestamps_) {
+                const double frame = 4.0 * static_cast<double>(assets_->frontend->config().hop_length);
+                append_words(stream_extra_[i].ids, stream_extra_[i].frames, stream_extra_[i].ids.size(),
+                    static_cast<double>(stream_segment_start_), frame,
+                    static_cast<double>(stream_source_rate_) / 16000.0, stream_extra_words_[i], extra_heads_[i]);
+            }
+            stream_extra_[i] = {};
+        }
+    }
+
+    // head=both: {"heads": {"<name>": {"text": ..., "words": [...]}}} for the heads beside the transcript's own.
+    void attach_extra_heads(runtime::TaskResult & result, const std::vector<std::string> & texts,
+        const std::vector<std::vector<runtime::WordTimestamp>> & words, bool timestamps) const {
+        if (extra_heads_.empty()) {
+            return;
+        }
+        namespace json = io::json;
+        json::Value::Object heads;
+        for (size_t i = 0; i < extra_heads_.size(); ++i) {
+            json::Value::Object head;
+            head.emplace("text", json::Value::make_string(i < texts.size() ? texts[i] : ""));
+            if (timestamps && i < words.size()) {
+                json::Value::Array list;
+                for (const auto & word : words[i]) {
+                    json::Value::Object item;
+                    item.emplace("word", json::Value::make_string(word.word));
+                    item.emplace("start_sample", json::Value::make_number(static_cast<double>(word.span.start_sample)));
+                    item.emplace("end_sample", json::Value::make_number(static_cast<double>(word.span.end_sample)));
+                    list.push_back(json::Value::make_object(std::move(item)));
+                }
+                head.emplace("words", json::Value::make_array(std::move(list)));
+            }
+            heads.emplace(assets_->head_names[extra_heads_[i]], json::Value::make_object(std::move(head)));
+        }
+        json::Value::Object data;
+        data.emplace("transcript_head", json::Value::make_string(assets_->head_names[head_]));
+        data.emplace("heads", json::Value::make_object(std::move(heads)));
+        result.custom_schema_output = runtime::CustomSchemaOutput{"gigaam_asr.heads.v1", json::Value::make_object(std::move(data))};
+    }
+
+    std::string piece_text(int32_t id, size_t head) const {
+        const auto & pieces = assets_->pieces_for(head);
         return pieces.empty() ? assets_->characters.at(static_cast<size_t>(id)) : pieces.at(static_cast<size_t>(id)).text;
     }
+    std::string piece_text(int32_t id) const { return piece_text(id, head_); }
 
     // Words of the first `count` tokens of the current segment, in samples of the input stream.
     void append_stream_words(size_t count, std::vector<runtime::WordTimestamp> & out) const {
         // One encoder frame = 4 hops of 10 ms (GigaAMStreaming: frame_shift_ms = 40).
         const double frame = 4.0 * static_cast<double>(assets_->frontend->config().hop_length);
         const double ratio = static_cast<double>(stream_source_rate_) / 16000.0;
-        append_words(stream_ids_, stream_frames_, count, static_cast<double>(stream_segment_start_), frame, ratio, out);
+        append_words(stream_ids_, stream_frames_, count, static_cast<double>(stream_segment_start_), frame, ratio, out, head_);
     }
 
     // Partial results publish every word up to the start of the last one, which may still grow (as
@@ -502,7 +587,7 @@ private:
     // Match upstream frames_to_words: token emission frames, not forced alignment.
     void append_words(const std::vector<int32_t> & ids, const std::vector<int64_t> & frames, size_t count,
         double start_sample, double frame_samples, double sample_ratio,
-        std::vector<runtime::WordTimestamp> & out) const {
+        std::vector<runtime::WordTimestamp> & out, size_t head) const {
         std::string word;
         bool has_word_tokens = false;
         int64_t first_frame = 0, last_frame = 0;
@@ -518,7 +603,7 @@ private:
             has_word_tokens = false;
         };
         for (size_t i = 0; i < count; ++i) {
-            auto piece = piece_text(ids[i]);
+            auto piece = piece_text(ids[i], head);
             if (piece.compare(0, 3, "\xE2\x96\x81") == 0) {
                 commit_word();
                 piece.erase(0, 3);
@@ -552,6 +637,12 @@ private:
                 time_major.data() + offset * mels, std::min(size, frames - offset), timestamps);
             out.ids.insert(out.ids.end(), part.ids.begin(), part.ids.end());
             out.frames.insert(out.frames.end(), part.frames.begin(), part.frames.end());
+            out.extra_heads.resize(part.extra_heads.size());
+            for (size_t i = 0; i < part.extra_heads.size(); ++i) {
+                auto & dst = out.extra_heads[i];
+                dst.ids.insert(dst.ids.end(), part.extra_heads[i].ids.begin(), part.extra_heads[i].ids.end());
+                dst.frames.insert(dst.frames.end(), part.extra_heads[i].frames.begin(), part.extra_heads[i].frames.end());
+            }
             out.encoder_frames += part.encoder_frames;
             out.encoder_ms += part.encoder_ms;
             out.inference_ms += part.inference_ms;
@@ -586,6 +677,10 @@ private:
     std::shared_ptr<const GigaAMAssets> assets_;
     std::shared_ptr<const model_spec::ModelContract> contract_;
     size_t head_ = 0;
+    std::vector<size_t> extra_heads_;  // head=both
+    std::vector<GigaAMHeadTokens> stream_extra_;
+    std::vector<std::string> stream_extra_text_;
+    std::vector<std::vector<runtime::WordTimestamp>> stream_extra_words_;
     GigaAMAssets::StreamContext stream_context_;
     std::vector<float> stream_samples_, stream_mel_, stream_vad_pending_;
     std::vector<int32_t> stream_ids_;

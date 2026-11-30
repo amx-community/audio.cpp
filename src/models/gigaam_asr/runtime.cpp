@@ -85,12 +85,17 @@ struct GigaAMRuntime::Impl {
     struct EncoderGraph {
         std::unique_ptr<Graph> graph;
         TensorValue features, positions, valid, encoded;
+        std::vector<TensorValue> extra_encoded;  // joint encoder projections of weights.extra_heads
         int64_t steps = 0;
     };
     runtime::CacheSlots<int64_t, std::unique_ptr<EncoderGraph>> encoders{2};
-    std::unique_ptr<Graph> predictor, joint;
-    TensorValue label, has_label, hidden, cell, next_hidden, next_cell, prediction;
-    TensorValue joint_frame, joint_prediction, next_label;
+    // RNN-T decoder graphs and state of one head: the session's head first, then weights.extra_heads.
+    struct Decoder {
+        std::unique_ptr<Graph> predictor, joint;
+        TensorValue label, has_label, hidden, cell, next_hidden, next_cell, prediction;
+        TensorValue joint_frame, joint_prediction, next_label;
+    };
+    std::vector<Decoder> head_decoders;
 
     Impl(const GigaAMAssets & assets, const GigaAMWeights & weights, core::ExecutionContext & execution)
         : assets(assets), weights(weights), execution(execution) {
@@ -168,6 +173,11 @@ struct GigaAMRuntime::Impl {
         state->encoded = modules::LinearModule({config.embed_dim, assets.joint_hidden, true})
             .build(ctx, x, weights.joint_encoder);
         encoder->output(state->encoded);
+        for (const auto & head : weights.extra_heads) {
+            state->extra_encoded.push_back(modules::LinearModule({config.embed_dim, assets.joint_hidden, true})
+                .build(ctx, x, head.joint_encoder));
+            encoder->output(state->extra_encoded.back());
+        }
         encoder->allocate();
         std::vector<int32_t> pos(static_cast<size_t>(padded));
         std::iota(pos.begin(), pos.end(), 0);
@@ -200,91 +210,118 @@ struct GigaAMRuntime::Impl {
         const int threads = decoder_threads();
         debug::timing_log_scalar("gigaam_asr.decoder_threads", static_cast<int64_t>(threads));
         core::set_backend_threads(execution.backend(), threads);
-        build_decoder_graphs();
+        GigaAMHeadWeights primary;
+        primary.head = weights.head;
+        primary.joint_encoder = weights.joint_encoder;
+        primary.joint_predictor = weights.joint_predictor;
+        primary.joint_output = weights.joint_output;
+        primary.predictor = weights.predictor;
+        primary.embedding = weights.embedding;
+        head_decoders.resize(1 + weights.extra_heads.size());
+        build_decoder_graphs(head_decoders[0], primary);
+        for (size_t i = 0; i < weights.extra_heads.size(); ++i) {
+            build_decoder_graphs(head_decoders[i + 1], weights.extra_heads[i]);
+        }
         core::set_backend_threads(execution.backend(), session_threads);
     }
 
-    void build_decoder_graphs() {
+    void build_decoder_graphs(Decoder & d, const GigaAMHeadWeights & w) {
         const auto hidden_size = assets.predictor_hidden;
-        predictor = std::make_unique<Graph>(execution, 512, "gigaam_asr.predictor");
-        auto ctx = predictor->build_context();
-        label = core::make_tensor(ctx, GGML_TYPE_I32, TensorShape::from_dims({1}));
-        has_label = core::make_tensor(ctx, GGML_TYPE_F32, TensorShape::from_dims({1, 1}));
-        hidden = core::make_tensor(ctx, GGML_TYPE_F32, TensorShape::from_dims({1, hidden_size}));
-        cell = core::make_tensor(ctx, GGML_TYPE_F32, hidden.shape);
-        for (auto t : {label, has_label, hidden, cell}) {
+        d.predictor = std::make_unique<Graph>(execution, 512, "gigaam_asr.predictor");
+        auto ctx = d.predictor->build_context();
+        d.label = core::make_tensor(ctx, GGML_TYPE_I32, TensorShape::from_dims({1}));
+        d.has_label = core::make_tensor(ctx, GGML_TYPE_F32, TensorShape::from_dims({1, 1}));
+        d.hidden = core::make_tensor(ctx, GGML_TYPE_F32, TensorShape::from_dims({1, hidden_size}));
+        d.cell = core::make_tensor(ctx, GGML_TYPE_F32, d.hidden.shape);
+        for (auto t : {d.label, d.has_label, d.hidden, d.cell}) {
             ggml_set_input(t.tensor);
         }
-        ggml_set_output(has_label.tensor);
-        auto x = modules::EmbeddingModule({assets.classes, hidden_size}).build(ctx, label, weights.embedding);
-        x = modules::MulModule().build(ctx, x, modules::RepeatModule({x.shape}).build(ctx, has_label));
-        const auto state = modules::LSTMCellModule({hidden_size, hidden_size}).build(ctx, x, hidden, cell, weights.predictor);
-        next_hidden = state.hidden;
-        next_cell = state.cell;
-        prediction = modules::LinearModule({hidden_size, assets.joint_hidden, true})
-            .build(ctx, state.hidden, weights.joint_predictor);
-        predictor->output(prediction);
-        predictor->output(next_hidden);
-        predictor->output(next_cell);
-        predictor->allocate();
+        ggml_set_output(d.has_label.tensor);
+        auto x = modules::EmbeddingModule({assets.classes, hidden_size}).build(ctx, d.label, w.embedding);
+        x = modules::MulModule().build(ctx, x, modules::RepeatModule({x.shape}).build(ctx, d.has_label));
+        const auto state = modules::LSTMCellModule({hidden_size, hidden_size}).build(ctx, x, d.hidden, d.cell, w.predictor);
+        d.next_hidden = state.hidden;
+        d.next_cell = state.cell;
+        d.prediction = modules::LinearModule({hidden_size, assets.joint_hidden, true})
+            .build(ctx, state.hidden, w.joint_predictor);
+        d.predictor->output(d.prediction);
+        d.predictor->output(d.next_hidden);
+        d.predictor->output(d.next_cell);
+        d.predictor->allocate();
 
-        joint = std::make_unique<Graph>(execution, 128, "gigaam_asr.joint");
-        ctx = joint->build_context();
-        joint_frame = core::make_tensor(ctx, GGML_TYPE_F32, TensorShape::from_dims({1, assets.joint_hidden}));
-        joint_prediction = core::make_tensor(ctx, GGML_TYPE_F32, joint_frame.shape);
-        ggml_set_input(joint_frame.tensor);
-        ggml_set_input(joint_prediction.tensor);
+        d.joint = std::make_unique<Graph>(execution, 128, "gigaam_asr.joint");
+        ctx = d.joint->build_context();
+        d.joint_frame = core::make_tensor(ctx, GGML_TYPE_F32, TensorShape::from_dims({1, assets.joint_hidden}));
+        d.joint_prediction = core::make_tensor(ctx, GGML_TYPE_F32, d.joint_frame.shape);
+        ggml_set_input(d.joint_frame.tensor);
+        ggml_set_input(d.joint_prediction.tensor);
         // Both inputs survive multiple joint evaluations between updates.
-        ggml_set_output(joint_frame.tensor);
-        ggml_set_output(joint_prediction.tensor);
-        x = modules::AddModule().build(ctx, joint_frame, joint_prediction);
+        ggml_set_output(d.joint_frame.tensor);
+        ggml_set_output(d.joint_prediction.tensor);
+        x = modules::AddModule().build(ctx, d.joint_frame, d.joint_prediction);
         x = modules::ReluModule().build(ctx, x);
-        x = modules::LinearModule({assets.joint_hidden, assets.classes, true}).build(ctx, x, weights.joint_output);
-        next_label = core::wrap_tensor(ggml_argmax(ctx.ggml, x.tensor), TensorShape::from_dims({1}), GGML_TYPE_I32);
-        joint->output(next_label);
-        joint->allocate();
+        x = modules::LinearModule({assets.joint_hidden, assets.classes, true}).build(ctx, x, w.joint_output);
+        d.next_label = core::wrap_tensor(ggml_argmax(ctx.ggml, x.tensor), TensorShape::from_dims({1}), GGML_TYPE_I32);
+        d.joint->output(d.next_label);
+        d.joint->allocate();
     }
 
     // RNN-T greedy decoding state: the predictor output for the last emitted label (blank at the start).
-    void reset_decoder() {
+    void reset_decoder(Decoder & d) {
         const int32_t blank = static_cast<int32_t>(assets.classes - 1);
         const std::vector<float> zeros(static_cast<size_t>(assets.predictor_hidden), 0.0f);
-        core::write_tensor_f32(hidden, zeros);
-        core::write_tensor_f32(cell, zeros);
-        core::write_tensor_i32(label, &blank, 1);
+        core::write_tensor_f32(d.hidden, zeros);
+        core::write_tensor_f32(d.cell, zeros);
+        core::write_tensor_i32(d.label, &blank, 1);
         const float zero = 0.0f;
-        core::write_tensor_f32(has_label, &zero, 1);
-        predictor->compute();
-        ggml_backend_tensor_copy(prediction.tensor, joint_prediction.tensor);
+        core::write_tensor_f32(d.has_label, &zero, 1);
+        d.predictor->compute();
+        ggml_backend_tensor_copy(d.prediction.tensor, d.joint_prediction.tensor);
         const float one = 1.0f;
-        core::write_tensor_f32(has_label, &one, 1);
+        core::write_tensor_f32(d.has_label, &one, 1);
     }
 
     // Greedy RNN-T over `steps` projected encoder frames, continuing the decoder state; frames are reported
     // from `frame_offset`.
-    void decode_frames(const float * projected, int64_t steps, int64_t frame_offset, bool timestamps,
-        GigaAMDecodedTokens & result) {
+    void decode_frames(Decoder & d, const float * projected, int64_t steps, int64_t frame_offset, bool timestamps,
+        std::vector<int32_t> & ids, std::vector<int64_t> & frames) {
         const int32_t blank = static_cast<int32_t>(assets.classes - 1);
-        auto & ids = result.ids;
         for (int64_t t = 0; t < steps; ++t) {
-            core::write_tensor_f32(joint_frame, projected + t * assets.joint_hidden,
+            core::write_tensor_f32(d.joint_frame, projected + t * assets.joint_hidden,
                 static_cast<size_t>(assets.joint_hidden));
             for (int64_t symbol = 0; symbol < assets.max_symbols_per_step; ++symbol) {
-                joint->compute();
+                d.joint->compute();
                 int32_t token;
-                ggml_backend_tensor_get(next_label.tensor, &token, 0, sizeof(token));
+                ggml_backend_tensor_get(d.next_label.tensor, &token, 0, sizeof(token));
                 if (token == blank) {
                     break;
                 }
                 ids.push_back(token);
-                if (timestamps) result.frames.push_back(frame_offset + t);
+                if (timestamps) frames.push_back(frame_offset + t);
                 // Blank transitions leave the predictor state untouched.
-                ggml_backend_tensor_copy(next_hidden.tensor, hidden.tensor);
-                ggml_backend_tensor_copy(next_cell.tensor, cell.tensor);
-                core::write_tensor_i32(label, &token, 1);
-                predictor->compute();
-                ggml_backend_tensor_copy(prediction.tensor, joint_prediction.tensor);
+                ggml_backend_tensor_copy(d.next_hidden.tensor, d.hidden.tensor);
+                ggml_backend_tensor_copy(d.next_cell.tensor, d.cell.tensor);
+                core::write_tensor_i32(d.label, &token, 1);
+                d.predictor->compute();
+                ggml_backend_tensor_copy(d.prediction.tensor, d.joint_prediction.tensor);
             }
+        }
+    }
+
+    void reset_decoders() {
+        for (auto & d : head_decoders) reset_decoder(d);
+    }
+
+    // Every head over the same frames: the session's head into result.ids, the others into result.extra_heads.
+    void decode_heads(const TensorValue & primary, const std::vector<TensorValue> & extra, int64_t steps,
+        int64_t frame_offset, bool timestamps, GigaAMDecodedTokens & result) {
+        const auto projected = core::read_tensor_f32(primary.tensor);
+        decode_frames(head_decoders[0], projected.data(), steps, frame_offset, timestamps, result.ids, result.frames);
+        result.extra_heads.resize(extra.size());
+        for (size_t i = 0; i < extra.size(); ++i) {
+            const auto values = core::read_tensor_f32(extra[i].tensor);
+            decode_frames(head_decoders[i + 1], values.data(), steps, frame_offset, timestamps,
+                result.extra_heads[i].ids, result.extra_heads[i].frames);
         }
     }
 
@@ -294,6 +331,7 @@ struct GigaAMRuntime::Impl {
         ZapformerStreamConfig config;
         ZapformerStreamGraph encoder;
         TensorValue projected;
+        std::vector<TensorValue> extra_projected;
     };
     std::unique_ptr<StreamGraph> stream;
     int64_t stream_position = 0;
@@ -317,6 +355,12 @@ struct GigaAMRuntime::Impl {
             state->projected = modules::LinearModule({assets.zapformer_encoder.embed_dim, assets.joint_hidden, true})
                 .build(ctx, state->encoder.encoded, weights.joint_encoder);
             state->graph->output(state->projected);
+            for (const auto & head : weights.extra_heads) {
+                state->extra_projected.push_back(
+                    modules::LinearModule({assets.zapformer_encoder.embed_dim, assets.joint_hidden, true})
+                        .build(ctx, state->encoder.encoded, head.joint_encoder));
+                state->graph->output(state->extra_projected.back());
+            }
             for (auto * update : state->encoder.updates) {
                 ggml_build_forward_expand(state->graph->graph, update);
             }
@@ -325,7 +369,7 @@ struct GigaAMRuntime::Impl {
         }
         reset_zapformer_stream(stream->encoder);
         stream_position = 0;
-        reset_decoder();
+        reset_decoders();
     }
 
     // `mel` holds `mel_frames` (at most 4 * chunk) time-major frames; fewer only for the last chunk of a stream.
@@ -349,8 +393,7 @@ struct GigaAMRuntime::Impl {
         result.encoder_ms = debug::elapsed_ms(started);
         const int64_t frames = std::min(config.chunk, ((mel_frames + 1) / 2 + 1) / 2);
         result.encoder_frames = frames;
-        const auto projected = core::read_tensor_f32(stream->projected.tensor);
-        decode_frames(projected.data(), frames, stream_position, timestamps, result);
+        decode_heads(stream->projected, stream->extra_projected, frames, stream_position, timestamps, result);
         stream_position += frames;
         result.inference_ms = debug::elapsed_ms(started);
         return result;
@@ -376,10 +419,9 @@ struct GigaAMRuntime::Impl {
                 if (timestamps) result.frames.push_back(span.start_frame);
             }
         } else {
-            const auto projected = core::read_tensor_f32(encoded.tensor);
             // v4 output keeps its even padding past encoder.steps
-            reset_decoder();
-            decode_frames(projected.data(), encoder.steps, 0, timestamps, result);
+            reset_decoders();
+            decode_heads(encoded, encoder.extra_encoded, encoder.steps, 0, timestamps, result);
         }
         result.inference_ms = debug::elapsed_ms(started);
         return result;

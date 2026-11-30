@@ -80,10 +80,11 @@
       {
         "name": "head",
         "type": "enum",
-        "description": "GigaAM-v4 dual-head checkpoints: e2e (punctuation and capitalization) or raw (normalized lowercase text). Ignored by single-head v3 and Multilingual checkpoints.",
+        "description": "GigaAM-v4 dual-head checkpoints: e2e (punctuation and capitalization), raw (normalized lowercase text), or both from one encoder pass (the e2e transcript, raw text and words in custom_schema_output gigaam_asr.heads.v1). Ignored by single-head v3 and Multilingual checkpoints.",
         "values": [
           "e2e",
-          "raw"
+          "raw",
+          "both"
         ],
         "required": false,
         "default": "e2e"
