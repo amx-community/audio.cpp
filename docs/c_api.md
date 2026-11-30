@@ -274,6 +274,12 @@ the result's text, and any voice-activity event carrying a segment appears as a
 speech segment. `audiocpp_stream_next_event()` sets `*out_event` to NULL when
 the queue is empty — that is `AUDIOCPP_OK`, not an error.
 
+Text that a streaming ASR model decodes only when the stream ends (the audio after the last chunk boundary, or a last
+syllable the model emits late) is not delivered as an event: `audiocpp_stream_finish()` returns it in the result,
+whose text is the complete transcript. Take the final text from that result rather than from the sum of the events.
+This is the same for every family built on `StreamingAsrSessionBase` (GigaAM, Parakeet TDT, SenseVoice, Kroko and
+others), whose pending update is folded into the final result when no event sink is installed.
+
 ## Symbol surface
 
 `libaudiocpp.so` exports exactly the entry points in `audiocpp.h` and nothing
