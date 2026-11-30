@@ -6,7 +6,7 @@ with AMX** (Advanced Matrix Extensions: Sapphire Rapids and newer). We run it in
 and TTS for a personal voice assistant.
 
 - **Default branch `amx`** = upstream + a short, linear series of patches; `main` mirrors upstream. Each rebase onto a
-  newer upstream is tagged `amx-<date>-<upstream sha>`; the current base is upstream `4dd866b` (`amx-2026-11-29-4dd866b`).
+  newer upstream is tagged `amx-<date>-<upstream sha>`; the current base is upstream `dbbf1c3` (`amx-2026-11-30-dbbf1c3`).
 - **Every AMX path is opt-in** through an environment variable; without them the build behaves as upstream.
 - **GigaAM-v4 is upstream now.** The port of [ai-sage/GigaAM-v4](https://huggingface.co/ai-sage/GigaAM-v4) (Zapformer
   encoder, Russian + English, MIT) started here and was merged in [#1434](https://github.com/0xShug0/audio.cpp/pull/1434);
@@ -14,8 +14,9 @@ and TTS for a personal voice assistant.
   the GGUF and builds the encoder from framework modules. The fork no longer carries its own copy. GGUFs converted before
   #1440 do not load and must be re-converted with `tools/gguf/gigaam_asr_convert.py`; the ready GGUFs at
   [amx-community/GigaAM-v4-GGUF](https://huggingface.co/amx-community/GigaAM-v4-GGUF) are in the new format.
-- **GigaAM-v4 streaming** (160/320/640 ms chunks, `--mode streaming`) is ported here first; it is not upstream yet. See
-  [below](#gigaam-v4-streaming).
+- **GigaAM-v4 beyond upstream**: streaming (160/320/640 ms chunks), word timestamps and confidence, end of phrase, the
+  `ctc` revision, both heads at once, hotwords, GigaAM's own VAD for long audio and (fork-only) beam search. See
+  [below](#gigaam-v4).
 - The upstream README follows below unchanged.
 
 ## What the fork adds
@@ -27,47 +28,63 @@ and TTS for a personal voice assistant.
 | RoPE memo | `GGML_ROPE_MEMO=1` | caches RoPE sin/cos rows that DiT models recompute in every layer and step |
 | AMX Conv1d for HiFT | `AUDIOCPP_HIFT_AMX=1` | stride-1 Conv1d of the HiFT vocoder on AMX-BF16 tiles, no im2col |
 | GigaAM RNN-T decoder threads | `GIGAAM_ASR_DECODER_THREADS=<n>` (default `min(4, threads)`) | tiny decoder graphs stop paying an OpenMP barrier on every core |
-| GigaAM-v4 streaming | `--mode streaming`, `--session-option gigaam_asr.future_context_ms=160\|320\|640` (default 640) | the checkpoint's own chunked mode: text and word timestamps while you speak, any input rate, VAD endpointing, the `ctc` revision, both heads at once; see [below](#gigaam-v4-streaming) |
+| GigaAM-v4 streaming and more | `--mode streaming`, `gigaam_asr.future_context_ms=160\|320\|640`; `head=both`, `hotwords`, `gigaam_asr.vad_model_path=gigaam-v4-vad.gguf`, … | the checkpoint's own chunked mode, word timestamps and confidence, end of phrase, the `ctc` revision, both heads, hotwords, `transcribe_longform` segmentation; see [below](#gigaam-v4) |
 | Plain Whisper | family `crisperwhisper` with an `openai/whisper-*` checkpoint | runs plain Whisper (e.g. large-v3-turbo) without CrisperWhisper mode tokens |
 | Whisper language detection | `language=auto` (now the default) or no language | one decoder step on the first 30 s picks the language (as `detect_language` in openai/whisper); it is returned in the transcription JSON |
 | Whisper encoder speed | on by default (`crisperwhisper.encoder_attention=flash`, `encoder_gelu=approx_erf`; `explicit` / `exact` for the reference path) | flash attention in the encoder (AMX-BF16 tiles with `GGML_FA_AMX=1`) and a vectorized erf GELU; the cross-attention value cache is kept transposed. Whisper large-v3-turbo q8_0 on 16 threads: 6 s phrase 2.56 s → 1.19 s, 50 min 341 s → 176 s; 0.7 % of words change vs the reference path |
 | Whisper on long recordings | on by default (`audio_chunk_mode=auto`) | each window starts at the last kept word, and speech the decoder jumped over is decoded again; see [below](#whisper-on-long-recordings) |
 
-## GigaAM-v4 streaming
+## GigaAM-v4
 
-GigaAM-v4 is trained for both full context and chunked streaming (`GigaAMStreaming` in its `modeling_gigaam.py`). The fork
-runs that mode on the CPU: the audio is cut into encoder chunks of 160, 320 or 640 ms, attention sees its own chunk plus
-1.28 s of history, the convolutions see nothing past the chunk, and each chunk is recognized as soon as its audio has
-arrived. Every cache (frontend convolutions, per-layer keys, values and convolution history) lives in the graph, so a
-stream costs one small graph per chunk.
+[ai-sage/GigaAM-v4](https://huggingface.co/ai-sage/GigaAM-v4) (Russian + English, MIT) runs in upstream since
+[#1434](https://github.com/0xShug0/audio.cpp/pull/1434) and [#1440](https://github.com/0xShug0/audio.cpp/pull/1440): full
+context, the `rnnt` revision, one head per session. The fork adds the rest of what the checkpoint's own
+`modeling_gigaam.py` can do, each part checked against it. Ready GGUFs:
+[amx-community/GigaAM-v4-GGUF](https://huggingface.co/amx-community/GigaAM-v4-GGUF) (`rnnt` and `ctc`, F16 and Q8_0, and
+GigaAM's VAD).
+
+| What | How | Notes |
+|---|---|---|
+| Streaming | `--mode streaming`, `gigaam_asr.future_context_ms=160\|320\|640` (default 640) | the checkpoint's own chunked mode (`GigaAMStreaming`); see below |
+| Word timestamps | `return_timestamps=true`; `timestamp_unit=token` for tokens | offline and streaming; from the decoder's emission frames |
+| Word confidence | in the words of the result | geometric mean of the token probabilities; below 0.5 more than half of the words are wrong |
+| End of phrase | `endpoint_silence_ms` with `gigaam_asr.vad_model_path` (bundled Silero) | streaming: decodes the rest at once, reports voice activity and `speech_segments` |
+| Both heads | `gigaam_asr.head=both` | e2e transcript plus raw text and words from one encoder pass |
+| `ctc` revision | the CTC GGUFs | offline and streaming |
+| Hotwords | `hotwords="Kubernetes, PostgreSQL"`, `hotwords_score` (default 2); the server's `prompt` | RNN-T heads; bonus-only automaton as in parakeet_tdt |
+| GigaAM's own VAD | `gigaam-v4-vad.gguf` in `gigaam_asr.vad_model_path`, `audio_chunk_mode=vad` | long audio segmented exactly as `transcribe_longform` |
+| Beam search (fork-only, not in the reference) | `beam_size=4` (default 1 = greedy, as the reference) | RNN-T heads, offline and chunked offline; works with hotwords, timestamps and confidence |
+| Long-form chunks | `audio_chunk_duration_sec` up to 30 s (v4 default 30, v3 25) | as the checkpoint |
+| Chunked offline | `future_context_ms` in an offline session | as `transcribe(future_context_ms=...)` |
+| Any input | any sample rate and channel count | streaming resampler, sample for sample the offline one |
+| Server | `/v1/audio/transcriptions` with `stream=true`, `/v1/audio/transcriptions/live` | words, voice activity and segments as SSE events (`timestamp_granularities=word`, options in `options`) |
+
+Verified on CPU only (Xeon Gold 5412U with AVX-512 and AMX, Ryzen 9 5950X with AVX2); CUDA and Metal are not tested.
+
+### Streaming
+
+GigaAM-v4 is trained for both full context and chunked streaming. The audio is cut into encoder chunks of 160, 320 or
+640 ms, attention sees its own chunk plus 1.28 s of history, the convolutions see nothing past the chunk, and each chunk
+is recognized as soon as its audio has arrived. Every cache (frontend convolutions, per-layer keys, values and
+convolution history) lives in the graph, so a stream costs one small graph per chunk.
 
 ```bash
 AUDIOCPP_AMX_STORES=gigaam_asr.weights audiocpp_cli --task asr --family gigaam_asr --mode streaming \
   --model gigaam-v4-rnnt-q8_0.gguf --session-option gigaam_asr.future_context_ms=160 \
-  --backend cpu --threads 4 --audio speech.wav   # --audio - reads live PCM from stdin
+  --request-option return_timestamps=true --backend cpu --threads 4 --audio speech.wav   # --audio - reads PCM from stdin
 ```
 
-What the stream does, all checked against the checkpoint's own Python:
-- **Word timestamps** (`return_timestamps=true`): a word is published once the next one has started, as
-  `GigaAMStreaming(word_timestamps=True)` does; `timestamp_unit=token` gives every token instead.
-- **Any input**: any sample rate and channel count, resampled exactly like the offline path.
-- **End of phrase** (`endpoint_silence_ms` with a streaming VAD such as the bundled Silero): after a pause the rest of
-  the chunk is decoded at once and the next speech starts a fresh stream; speech starts and closed segments are
-  reported as voice activity and `speech_segments`.
-- **Both heads in one pass** (`gigaam_asr.head=both`): the e2e transcript plus the raw text and words.
-- **The `ctc` revision** of GigaAM-v4 (CTC heads) streams the same way.
-- **Chunked offline**: `future_context_ms` in an offline session decodes a file with the streaming encoder, as
-  `transcribe(future_context_ms=...)` does.
-- **Server**: `/v1/audio/transcriptions` with `stream=true` and `/v1/audio/transcriptions/live` (raw PCM) carry the
-  words, voice activity and segments as SSE events (`timestamp_granularities=word`, request options in `options`).
+A word is published once the next one has started, as `GigaAMStreaming(word_timestamps=True)` does. With
+`endpoint_silence_ms` the rest of the chunk is decoded at once after a pause and the next speech starts a fresh stream.
 
 **Parity** (PyTorch fp32, F16 GGUF): RNN-T streaming text byte-identical on 48 of 48 runs (8 recordings, 2 s to 5 min,
 Russian and English, 160/320/640 ms, both heads) and the same for packets of 7 ms to 60 s; word timestamps equal to the
-sample on 24 of 24; endpoint segments equal `GigaAMStreaming` on each stretch. CTC: streaming 12 of 12, its words 8 of 8,
-chunked offline 8 of 8, full context 5 of 6 (the 6th differs in a syllable cut off at the end of the file; equal with
-F32 weights). On an AVX2-only CPU (Ryzen 9 5950X) 47 of the 48 RNN-T texts are byte-identical; the 48th (5 min, 640 ms,
-e2e) drops one «и». Q8_0 changes 0.3–1.6 % of the words of the 5 min recording. Streaming against full context on that
-recording: 4–6 % of the words differ, mostly endings and short words.
+sample on 24 of 24; endpoint segments equal `GigaAMStreaming` on each stretch; stream word timestamps do not drift from
+offline ones over 42 s (at most 141 samples). CTC: streaming 12 of 12, its words 8 of 8, chunked offline 8 of 8, full
+context 5 of 6 (the 6th differs in a syllable cut off at the end of the file; equal with F32 weights). On an AVX2-only CPU
+47 of the 48 RNN-T texts are byte-identical; the 48th (5 min, 640 ms, e2e) drops one «и». Q8_0 changes 0.3–1.6 % of the
+words of the 5 min recording. Streaming against full context on that recording: 4–6 % of the words differ, mostly
+endings and short words.
 
 **Numbers** (Xeon Gold 5412U, 45 s of speech, median time per encoder chunk, decoding included; in brackets the
 real-time factor with Q8_0 + AMX):
@@ -86,13 +103,65 @@ real-time factor with Q8_0 + AMX):
   (RTF 0.06), so 640 ms streaming costs about the same as offline and 160 ms about 2.7×.
 - **Latency**, end of a phrase to its complete text, 4 threads, Q8_0 + AMX, 20 ms packets: about 0.11 s with 160 and
   320 ms chunks; with 640 ms 0.26–0.44 s, because the model often emits the last syllable only with the next chunk (the
-  same in PyTorch); with `endpoint_silence_ms=300` that drops to 0.15–0.26 s.
-  An earlier version of this section said 0.9–1.05 s for 640 ms. That was partly our own delay: a chunk needs 10 ms of audio
-  past its end (the last STFT window), and the streaming policy asked for packets of a whole chunk, so every chunk waited
-  for the next packet. The policy now asks for 20 ms packets.
+  same in PyTorch); with `endpoint_silence_ms=300` that drops to 0.15–0.26 s. (An earlier version of this README said
+  0.9–1.05 s for 640 ms: the streaming policy asked for packets of a whole chunk, so every chunk waited for the next
+  packet. It now asks for 20 ms packets.)
 - For scale, T-one (t-tech streaming CTC for Russian, 71M, 300 ms chunks, onnxruntime, greedy decoding) on the same
   machine: 30 ms per chunk on one thread (RTF 0.10), 0.7–0.9 s from the end of a phrase to its text (it publishes a phrase
   at the pause), 0.57 GB RSS.
+- **End of phrase, which VAD** (WER, 320 ms chunks, 500 ms endpoints): the streaming Silero VAD 5.85 % on an hour of
+  Golos commands and 7.00 % on two hours of English tech podcasts (e2e), GigaAM's VAD 6.03 and 7.23 %; one stream without
+  endpoints 7.13 % on Golos. Use Silero for endpoints.
+
+### Long audio
+
+GigaAM-v4's own VAD (`gigaam-v4-vad.gguf`, converted with `tools/gguf/gigaam_asr_convert.py --vad`) makes
+`audio_chunk_mode=vad` the same as `transcribe_longform`: segment boundaries equal on 1244 of 1244 segments.
+
+```bash
+audiocpp_cli --task asr --family gigaam_asr --model gigaam-v4-rnnt-q8_0.gguf \
+  --session-option gigaam_asr.vad_model_path=gigaam-v4-vad.gguf --request-option audio_chunk_mode=vad \
+  --backend cpu --threads 8 --audio long.wav --text-out out.txt
+```
+
+WER (F16; two hours of English tech podcasts with manual transcripts, an hour of Golos crowd commands glued into 5 min
+files):
+
+| | podcasts, e2e | podcasts, raw | Golos, raw |
+|---|---|---|---|
+| fixed chunks of 25 s at quiet points (upstream default) | 6.18 % | 5.63 % | 6.47 % |
+| the same with 30 s | 6.02 % | 5.67 % | 6.42 % |
+| Silero VAD with `transcribe_longform`'s settings | 5.97 % | 5.65 % | 5.18 % |
+| **GigaAM's VAD** | **5.93 %** | **5.65 %** | **4.82 %** |
+| PyTorch `transcribe_longform` (reference) | 5.92 % | 5.65 % | 4.82 % |
+
+- **Hotwords**: twelve show and guest names on the podcasts raised the correctly written occurrences of the most frequent
+  ones (3 → 6 of 6, 12 → 15 of 17, 40 → 43 of 44) while the WER stayed the same (6.02 → 5.98 %, raw 5.67 → 5.64 %).
+- **Confidence**: on a 40 min podcast the median word confidence is 0.96 for correct words and 0.82 for wrong ones; 53 %
+  of the words below 0.5 are wrong, against 2.3 % overall.
+- **Beam search** (fork-only: the checkpoint's own code decodes greedily, and so does this fork unless asked): with 4 beams
+  the WER on the podcasts drops from 5.93 to 5.46 % (e2e) and from 5.65 to 5.53 % (raw), mostly short words the greedy
+  search drops; on Golos it is 4.98 against 4.82 %. Together with the hotwords 99 of the 106 occurrences of the twelve
+  names are written correctly (greedy 75, hotwords alone 90, beam alone 79), WER 5.53 %. The words are the same as from
+  a PyTorch beam search of the same kind. `beam_size` is declared in this repository's `model_specs/gigaam_asr.json`, not
+  in the specs embedded in the published GGUFs (they stay loadable by upstream): use a deployment build
+  (`-DAUDIOCPP_DEPLOYMENT_BUILD=ON`, built-in specs), run from a directory with `model_specs/`, or pass
+  `--model-spec-override`.
+
+**Long audio speed** (40 min English podcast, Xeon Gold 5412U, 24 threads, wall time with model load, best of 2):
+
+| | Q8_0 + AMX | F16, no AMX |
+|---|---|---|
+| fixed 30 s chunks at quiet points | 14.4 s | — |
+| GigaAM's VAD | 16.2 s | 24.1 s |
+| GigaAM's VAD + 4 beams | 24.3 s | 31.5 s |
+| GigaAM's VAD + hotwords / + hotwords and 4 beams | 16.8 / 29.0 s | — |
+| Silero VAD | 24.3 s | — |
+
+The F16 texts are byte-identical on this machine and on a Ryzen 9 5950X (AVX2), greedy and beam.
+
+**Known gaps.** No GPU testing; beam search only offline and over RNN-T heads; GigaAM's VAD is not a streaming model (for endpoints it rescans the last
+seconds every 160 ms and is slightly worse than Silero); the multilingual and emotion checkpoints are not covered.
 
 ## Whisper on long recordings
 
