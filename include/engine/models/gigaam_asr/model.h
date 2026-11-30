@@ -30,6 +30,10 @@ struct GigaAMAssets {
     ZapformerConfig zapformer_encoder;
     std::vector<std::string> head_names;
     std::vector<std::vector<tokenizers::SentencePiecePiece>> head_pieces;
+    // GigaAM-v4 ctc revision: CTC heads with character vocabularies of their own sizes.
+    std::vector<std::vector<std::string>> head_characters;
+    std::vector<int64_t> head_classes;
+    int64_t classes_for(size_t head) const { return head_classes.empty() ? classes : head_classes.at(head); }
     // GigaAM-v4 streaming contexts from config "streaming.contexts", with the encoder's attention window per chunk.
     struct StreamContext {
         int64_t future_context_ms = 0;
@@ -46,6 +50,7 @@ struct GigaAMAssets {
 // Head-specific RNN-T tensors of a further GigaAM-v4 head decoded from the same encoder output.
 struct GigaAMHeadWeights {
     size_t head = 0;
+    modules::LinearWeights ctc;  // CTC heads
     modules::LinearWeights joint_encoder, joint_predictor, joint_output;
     modules::LSTMCellWeights predictor;
     core::TensorValue embedding;
