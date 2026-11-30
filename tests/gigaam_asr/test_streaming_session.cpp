@@ -1,7 +1,9 @@
 // GigaAM-v4 streaming session test: the transcript and word timestamps of sample_16k.wav at 160 ms chunks must
 // match the checkpoint's own GigaAMStreaming (PyTorch fp32, see README.md: python_reference.py
 // --future-context-ms 160 --word-timestamps) and must not depend on how the audio is packetized or on its
-// sample rate and channel count (the stream resamples like the offline path).
+// sample rate and channel count (the stream resamples like the offline path). On a longer input (three clips back
+// to back, 42 s) the stream's word timestamps must agree with the offline chunked mode (same encoder, one
+// long-form chunk) word for word, without drift (as the Parakeet window timestamp check, within two frames).
 //
 // Requires models/GigaAM-ASR-GGUF/gigaam-v4-rnnt-f16.gguf (see docs/models/gigaam_asr.md); without it the test
 // SKIPs via SKIP_RETURN_CODE. Pass --model to use another file and --spec for a model spec directory.
@@ -13,6 +15,7 @@
 #include "engine/framework/runtime/session.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
@@ -149,6 +152,34 @@ int main(int argc, char ** argv) {
                      resampled.words[i].span.start_sample == 3 * expected.words[i].span.start_sample;
         }
         check(scaled, "48 kHz stereo: word timestamps");
+        // No drift on a longer stream: offline (chunked encoder, one 42 s chunk) against streaming.
+        const auto other = engine::audio::read_wav_f32(
+            root / "assets/asr_validation/librispeech/librispeech_test_clean_6930-75918-0001.wav");
+        std::vector<float> joined = wav.samples;
+        joined.insert(joined.end(), other.samples.begin(), other.samples.end());
+        joined.insert(joined.end(), wav.samples.begin(), wav.samples.end());
+        const auto streamed = run_stream(*streaming, joined, 16000, 1, 320);
+        auto offline_options = options;
+        auto offline_base = model->create_task_session(
+            {engine::runtime::VoiceTaskKind::Asr, engine::runtime::RunMode::Offline}, offline_options);
+        auto * offline = dynamic_cast<engine::runtime::IOfflineVoiceTaskSession *>(offline_base.get());
+        engine::runtime::TaskRequest request;
+        request.audio_input = engine::runtime::AudioBuffer{16000, 1, joined};
+        request.options["return_timestamps"] = "true";
+        request.options["audio_chunk_mode"] = "none";
+        offline_base->prepare(engine::runtime::build_preparation_request(request));
+        const auto full = offline->run(request);
+        check(full.text_output && full.text_output->text == streamed.text, "42 s: offline chunked text differs from the stream");
+        check(full.word_timestamps.size() == streamed.words.size() && !streamed.words.empty(), "42 s: word count");
+        int64_t worst = 0;
+        for (size_t i = 0; i < std::min(full.word_timestamps.size(), streamed.words.size()); ++i) {
+            check(full.word_timestamps[i].word == streamed.words[i].word, "42 s: word " + std::to_string(i));
+            worst = std::max<int64_t>(worst,
+                std::llabs(full.word_timestamps[i].span.start_sample - streamed.words[i].span.start_sample));
+        }
+        check(worst <= 1280, "42 s: timestamp drift " + std::to_string(worst) + " samples");
+        std::printf("42 s: %zu words, largest start difference stream vs offline %lld samples\n", streamed.words.size(),
+            static_cast<long long>(worst));
         if (failures == 0) std::printf("gigaam_asr streaming session test passed\n");
         return failures == 0 ? 0 : 1;
     } catch (const std::exception & error) {
