@@ -1,5 +1,7 @@
 #include "engine/framework/modules/vocoders/hift_vocoder.h"
 
+#include "conv1d_amx.h"
+
 #include "engine/framework/assets/tensor_source.h"
 #include "engine/framework/audio/dsp.h"
 #include "engine/framework/audio/istft_graph.h"
@@ -99,9 +101,9 @@ int64_t causal_conv1d_padding(int64_t kernel, int64_t dilation) {
 
 // Runs a convolution through conv1d_direct with `isa`: packs its weights and fixes the op's parameters, with the same
 // padding as the ggml_conv_1d graph (read from the gathered tile instead of a pad node). Only stride-1 convolutions
-// with F32 weights; the others keep ggml_conv_1d.
+// with F32 weights that the AMX conv did not take; the others keep ggml_conv_1d.
 void use_direct_conv(core::BackendWeightStore & store, Conv1dWeights & conv, conv1d_direct::Isa isa) {
-    if (conv.stride != 1 || conv.weight_tensor.type != GGML_TYPE_F32) {
+    if (conv.stride != 1 || conv.weight_tensor.type != GGML_TYPE_F32 || conv.amx_params) {
         return;
     }
     auto packed = conv1d_direct::pack_weight(conv.weight.data(), conv.out_channels, conv.in_channels, conv.kernel);
@@ -159,6 +161,18 @@ Conv1dWeights load_conv1d(
     if (use_bias) {
         conv.bias = source.require_f32(tensor_name(config, prefix + ".bias"), {out_channels});
         conv.bias_tensor = store.make_from_f32(core::TensorShape::from_dims({out_channels}), assets::TensorStorageType::F32, conv.bias);
+    }
+    if (conv1d_amx::enabled() && stride == 1 && out_channels % 16 == 0 && kernel > 1) {
+        const auto packed = conv1d_amx::pack_weight(conv.weight, out_channels, in_channels, kernel);
+        conv.amx_params = std::make_shared<Conv1dWeights::AmxParams>();
+        conv.amx_params->kernel = kernel;
+        conv.amx_params->dilation = dilation;
+        conv.amx_params->icp = conv1d_amx::pad32(in_channels);
+        conv.amx_weight_tensor = store.make_tensor(
+            core::TensorShape::from_dims({out_channels, kernel * conv.amx_params->icp}),
+            GGML_TYPE_BF16,
+            packed.data(),
+            packed.size() * sizeof(uint16_t));
     }
     return conv;
 }
@@ -409,6 +423,20 @@ ggml_tensor * conv1d(
             0,
             0);
         padding = 0;
+    }
+
+    if (conv.amx_params) {
+        if (padding != 0) {
+            input = ggml_pad_ext(ctx, input, static_cast<int>(padding), static_cast<int>(padding), 0, 0, 0, 0, 0, 0);
+        }
+        static_assert(sizeof(conv1d_amx::conv_params) == sizeof(Conv1dWeights::AmxParams), "conv1d_amx params layout");
+        ggml_tensor * y = conv1d_amx::build(
+            ctx, contiguous_if_needed(ctx, input), conv.amx_weight_tensor.tensor,
+            reinterpret_cast<conv1d_amx::conv_params *>(conv.amx_params.get()), conv.out_channels);
+        if (conv.use_bias) {
+            y = ggml_add(ctx, y, weight_2d(ctx, conv.bias_tensor, 1, conv.out_channels, name + ".bias"));
+        }
+        return named(y, name.c_str());
     }
 
     ggml_tensor * weight =
