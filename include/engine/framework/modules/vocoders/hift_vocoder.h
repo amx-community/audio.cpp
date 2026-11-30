@@ -82,6 +82,14 @@ struct HiftVocoderWeights {
         int64_t pad_right = 0;
         int64_t dilation = 1;
         bool use_bias = false;
+        // fork patch: weights packed for the AMX conv (conv1d_amx.h); empty unless AUDIOCPP_HIFT_AMX=1
+        core::TensorValue amx_weight_tensor;
+        struct AmxParams {
+            int64_t kernel = 0;
+            int64_t dilation = 1;
+            int64_t icp = 0;
+        };
+        std::shared_ptr<AmxParams> amx_params;
         // conv1d_direct: the packed weights and the op's parameters (set at load, read when a graph runs); empty when
         // the convolution runs through ggml_conv_1d.
         core::TensorValue direct_weight_tensor;

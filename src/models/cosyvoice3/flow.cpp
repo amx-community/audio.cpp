@@ -21,6 +21,7 @@
 #include <ggml.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <chrono>
 #include <cmath>
 #include <memory>
@@ -148,6 +149,11 @@ modules::DitRuntimeConfig dit_config(const CosyVoice3Config & c, assets::TensorS
     m.position_kernel = kConvPosKernel; m.position_groups = kConvPosGroups;
     m.self_attention = {c.flow_heads, c.flow_heads, c.flow_head_dim, modules::DitQKNorm::None, 1e-6f,
         {c.flow_head_dim, GGML_ROPE_TYPE_NORMAL, 10000.f}};
+    // fork patch: with GGML_FA_AMX=1 the DiT attention asks for default precision, which lets ggml's CPU flash
+    // attention run its GEMMs in bf16 on AMX (see ggml-cpu/fa-amx.h); the AR decoder keeps F32 and stays exact
+    if (const char * fa_amx = std::getenv("GGML_FA_AMX"); fa_amx != nullptr && std::atoi(fa_amx) != 0) {
+        m.self_attention.precision = GGML_PREC_DEFAULT;
+    }
     return out;
 }
 
