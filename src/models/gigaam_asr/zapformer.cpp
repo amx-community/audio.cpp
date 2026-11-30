@@ -384,6 +384,8 @@ core::TensorValue build_zapformer_encoder(
             const auto count = inputs.valid.shape.at(1) / ds;
             LayerContext lc;
             lc.frames = count;
+            // valid[::ds]: with ds > 1 every kept frame is real, because the padding is shorter than ds; this holds for
+            // the largest downsampling only, so load_zapformer_config refuses any other factor above 1.
             lc.valid_frames = ds > 1 ? count : frames;
             lc.positions = core::wrap_tensor(ggml_view_1d(ctx.ggml, inputs.positions.tensor, count, 0),
                 TensorShape::from_dims({count}), GGML_TYPE_I32);
