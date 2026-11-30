@@ -31,26 +31,7 @@
 
 namespace engine::modules::conv1d_amx {
 
-#ifdef AUDIOCPP_CONV1D_AMX
-
-inline bool enabled() {
-    static const bool on = [] {
-        const char * e = std::getenv("AUDIOCPP_HIFT_AMX");
-        if (e == nullptr || std::atoi(e) == 0) {
-            return false;
-        }
-        unsigned a = 0, b = 0, c = 0, d = 0;
-        if (!__get_cpuid_count(7, 0, &a, &b, &c, &d)) {
-            return false;
-        }
-        const bool amx_bf16 = (d >> 22) & 1, amx_tile = (d >> 24) & 1;
-        const bool avx512_bf16 = __get_cpuid_count(7, 1, &a, &b, &c, &d) && ((a >> 5) & 1);
-        // ARCH_REQ_XCOMP_PERM for XFEATURE_XTILEDATA
-        return amx_bf16 && amx_tile && avx512_bf16 && syscall(SYS_arch_prctl, 0x1023, 18) == 0;
-    }();
-    return on;
-}
-
+// Portable parts: hift_vocoder.cpp names them on every platform (behind enabled(), which is false without AMX).
 inline int64_t pad32(int64_t n) {
     return (n + 31) / 32 * 32;
 }
@@ -80,6 +61,26 @@ struct conv_params {
     int64_t dilation = 1;
     int64_t icp = 0;
 };
+
+#ifdef AUDIOCPP_CONV1D_AMX
+
+inline bool enabled() {
+    static const bool on = [] {
+        const char * e = std::getenv("AUDIOCPP_HIFT_AMX");
+        if (e == nullptr || std::atoi(e) == 0) {
+            return false;
+        }
+        unsigned a = 0, b = 0, c = 0, d = 0;
+        if (!__get_cpuid_count(7, 0, &a, &b, &c, &d)) {
+            return false;
+        }
+        const bool amx_bf16 = (d >> 22) & 1, amx_tile = (d >> 24) & 1;
+        const bool avx512_bf16 = __get_cpuid_count(7, 1, &a, &b, &c, &d) && ((a >> 5) & 1);
+        // ARCH_REQ_XCOMP_PERM for XFEATURE_XTILEDATA
+        return amx_bf16 && amx_tile && avx512_bf16 && syscall(SYS_arch_prctl, 0x1023, 18) == 0;
+    }();
+    return on;
+}
 
 constexpr int64_t T_PAD = 32;  // zero tail of xp, so a partial last time block may read past T_in
 
@@ -189,8 +190,13 @@ inline ggml_tensor * build(ggml_context * ctx, ggml_tensor * x, ggml_tensor * wp
 
 #else
 
+// No AMX code off x86-64 Linux/GCC-compatible builds: enabled() is false, so build() is never reached.
 inline bool enabled() {
     return false;
+}
+
+inline ggml_tensor * build(ggml_context *, ggml_tensor *, ggml_tensor *, conv_params *, int64_t) {
+    GGML_ABORT("conv1d_amx::build called without AMX support");
 }
 
 #endif
