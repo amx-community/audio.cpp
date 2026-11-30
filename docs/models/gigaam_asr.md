@@ -10,7 +10,7 @@ use the `gigaam_asr` family. All are released under the MIT license.
 | Task | `asr` |
 | Mode | `offline`; `streaming` for GigaAM-v4 |
 | Output | Transcript text, longform segments, optional word timestamps |
-| Long-form audio | Automatic quiet-energy chunking |
+| Long-form audio | Automatic quiet-energy chunking (chunks of up to 30 s for v4, 25 s for v3) |
 | Languages | v3: Russian; Multilingual: Russian, Kazakh, Kyrgyz, Uzbek, English; v4: Russian, English |
 
 ## Variants
@@ -140,6 +140,10 @@ After `endpoint_silence_ms` of silence the rest of the current chunk is decoded 
 text of each segment equals what `GigaAMStreaming` gives for that stretch of audio. The cost is the left context
 (1.28 s) at each cut, so keep the pause long enough not to split phrases.
 
+Offline sessions can decode with the same chunked encoder: `--session-option gigaam_asr.future_context_ms=640`
+without `--mode streaming` runs every long-form chunk through it, as `transcribe(..., future_context_ms=640)`
+does upstream, and gives the text a stream of that chunk would give.
+
 GGUFs that embed a model spec older than these options reject them; pass `--model-spec-override model_specs`
 or use re-converted files.
 
@@ -178,7 +182,7 @@ JSON request above to select timestamp or chunking options.
 | `return_timestamps` | `false` | Include word start/end times; enabled automatically by CLI `--words-out`. |
 | `audio_chunk_mode` | `auto` | `auto` and `quiet_energy` split near quiet points; `fixed` uses equal-duration chunks; `vad` uses the selected VAD; `none` processes the whole recording at once. |
 | `endpoint_silence_ms` | `0` | Streaming only: end the segment after this much silence, detected by the streaming VAD in `gigaam_asr.vad_model_path`; `0` disables. |
-| `audio_chunk_duration_sec` | `25` | Maximum chunk duration, from 0.02 to 25 seconds. Ignored by `none`; disabling chunking increases memory use on long recordings. |
+| `audio_chunk_duration_sec` | `30` (v4), `25` | Maximum chunk duration: 0.02 to 30 seconds for GigaAM-v4 (its long-form limit), to 25 for v3 and Multilingual. Ignored by `none`; disabling chunking increases memory use on long recordings. |
 
 ## Session Options (use with `--session-option`)
 
@@ -186,7 +190,7 @@ JSON request above to select timestamp or chunking options.
 |---|---|---|
 | `weight_type` | `native` | Weight storage override. |
 | `gigaam_asr.head` | `e2e` | GigaAM-v4 head: `e2e` or `raw`. Single-head v3 and Multilingual packages ignore it. |
-| `gigaam_asr.future_context_ms` | `640` | GigaAM-v4 streaming sessions: encoder chunk (future context) in ms, one of the checkpoint's streaming contexts (160, 320, 640). |
+| `gigaam_asr.future_context_ms` | streaming: `640`; offline: unset | GigaAM-v4 encoder chunk (future context) in ms, one of the checkpoint's streaming contexts (160, 320, 640). Offline sessions use full context unless it is set (see [Streaming](#streaming)). |
 | `gigaam_asr.vad_model_path` | Empty | VAD model path, required for `audio_chunk_mode=vad` and for `endpoint_silence_ms` (the model must support streaming, e.g. Silero). Legacy unprefixed `vad_model_path` remains accepted. |
 
 Translation and speaker labels are not exposed by this port; live streaming is GigaAM-v4 only.
