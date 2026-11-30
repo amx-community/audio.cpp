@@ -62,6 +62,12 @@ public:
                 ms = std::stoll(*option);
             }
             stream_context_ = assets_->stream_context(ms);
+        } else if (const auto option =
+                       runtime::find_option(options.options, {"gigaam_asr.future_context_ms", "future_context_ms"})) {
+            // Offline with a future context: the whole input through the chunked (streaming) encoder, as
+            // GigaAMDualASR.transcribe(future_context_ms=...) does; without the option, full context.
+            stream_context_ = assets_->stream_context(std::stoll(*option));
+            offline_chunked_ = true;
         }
         const auto type = assets::parse_tensor_storage_type(
             runtime::find_option(options.options, {"gigaam_asr.weight_type", "weight_type"}).value_or("native"));
@@ -107,7 +113,8 @@ public:
             }
             frontend_ms += prepared.second;
             const auto & features = prepared.first;
-            const auto decoded = runtime_->transcribe(features, row.timestamps, row.language);
+            const auto decoded = offline_chunked_ ? transcribe_chunked(features, row.timestamps, row.language)
+                                                  : runtime_->transcribe(features, row.timestamps, row.language);
             encoder_ms += decoded.encoder_ms;
             inference_ms += decoded.inference_ms;
             append(row, index, decoded);
@@ -146,9 +153,13 @@ protected:
         auto mono = audio::convert_interleaved_audio_to_mono_linear_resampled(
             audio_input.samples, audio_input.sample_rate, audio_input.channels, 16000);
         const auto mode = audio::parse_audio_chunk_mode(request.options);
-        const float seconds = audio::parse_audio_chunk_seconds_override(request.options).value_or(25.0f);
-        if (!std::isfinite(seconds) || seconds < 0.02f || seconds > 25.0f) {
-            throw runtime::InvalidRequestError("GigaAM audio_chunk_duration_sec must be between 0.02 and 25");
+        // Zapformer (v4, Multilingual-v2) long-form segments are up to 30 s (modeling_gigaam LONGFORM_THRESHOLD);
+        // v3 and Multilingual keep 25 s.
+        const float max_seconds = assets_->zapformer ? 30.0f : 25.0f;
+        const float seconds = audio::parse_audio_chunk_seconds_override(request.options).value_or(max_seconds);
+        if (!std::isfinite(seconds) || seconds < 0.02f || seconds > max_seconds) {
+            throw runtime::InvalidRequestError("GigaAM audio_chunk_duration_sec must be between 0.02 and " +
+                std::to_string(static_cast<int>(max_seconds)));
         }
         const auto chunk_samples = static_cast<int64_t>(seconds * 16000);
         // vad (opt-in): chunks at the VAD's speech segments, so music or background noise that GigaAM-v4 would turn into
@@ -233,6 +244,12 @@ protected:
     std::vector<runtime::TaskResult> run_packed(const std::vector<runtime::TaskRequest> & requests) {
         if (requests.empty() || requests.size() > 8) {
             throw std::runtime_error("GigaAM requires 1 to 8 offline requests per batch");
+        }
+        if (offline_chunked_) {
+            // The chunked (streaming) encoder keeps one stream state: decode the requests one by one.
+            std::vector<runtime::TaskResult> results;
+            for (const auto & request : requests) results.push_back(run(request));
+            return results;
         }
         std::vector<Utterance> rows;
         size_t rounds = 0;
@@ -622,12 +639,37 @@ private:
         commit_word();
     }
 
+    // One offline chunk through the streaming encoder: a fresh stream, every encoder chunk, the rest as final.
+    GigaAMDecodedTokens transcribe_chunked(
+        const audio::AudioTensor & mel, bool timestamps, const std::vector<float> & language) {
+        const int64_t mels = mel.shape.at(1), frames = mel.shape.at(2);
+        std::vector<float> time_major(static_cast<size_t>(mels * frames));
+        for (int64_t t = 0; t < frames; ++t) {
+            for (int64_t m = 0; m < mels; ++m) {
+                time_major[static_cast<size_t>(t * mels + m)] = mel.values[static_cast<size_t>(m * frames + t)];
+            }
+        }
+        runtime_->stream_begin(stream_context_.encoder, language);
+        GigaAMDecodedTokens out;
+        const int64_t size = 4 * stream_context_.encoder.chunk;
+        for (int64_t offset = 0; offset < frames; offset += size) {
+            const auto part = runtime_->stream_chunk(
+                time_major.data() + offset * mels, std::min(size, frames - offset), timestamps);
+            out.ids.insert(out.ids.end(), part.ids.begin(), part.ids.end());
+            out.frames.insert(out.frames.end(), part.frames.begin(), part.frames.end());
+            out.encoder_frames += part.encoder_frames;
+            out.encoder_ms += part.encoder_ms;
+            out.inference_ms += part.inference_ms;
+        }
+        return out;
+    }
+
     static constexpr size_t kVadWindow = 512;  // 32 ms at 16 kHz, the Silero streaming window
     // A shorter chunk has no full STFT window (n_fft 320, 20 ms): it is attached to the chunk before it.
     static constexpr int64_t kAnalysisWindowSamples = 320;
     // The longest chunk GigaAM is given: modeling_gigaam's transcribe() refuses more than 30 s (LONGFORM_THRESHOLD) and
-    // transcribe_longform cuts at strict_limit_duration = 30 s. audio_chunk_duration_sec stops at 25 s, so attaching a
-    // short tail stays below it; the limit only keeps the attach rule from growing a chunk past what the model takes.
+    // transcribe_longform cuts at strict_limit_duration = 30 s. audio_chunk_duration_sec stops at 30 s for Zapformer
+    // checkpoints and 25 s for the others; the limit keeps the attach rule from growing a chunk past what the model takes.
     static constexpr int64_t kMaxChunkSamples = 30 * 16000;
 
 private:
@@ -693,6 +735,7 @@ private:
     int64_t stream_endpoint_ms_ = 0, stream_vad_endpoint_ms_ = 0;
     bool stream_timestamps_ = false;
     std::vector<float> stream_language_;
+    bool offline_chunked_ = false;
     double stream_frontend_ms_ = 0.0;
     std::unique_ptr<runtime::ILoadedVoiceModel> stream_vad_model_;
     std::unique_ptr<runtime::IVoiceTaskSession> stream_vad_session_;
