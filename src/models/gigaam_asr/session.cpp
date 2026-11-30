@@ -119,9 +119,12 @@ public:
             chunks = audio::plan_quiet_energy_audio_chunks(
                 mono, {chunk_samples, std::min<int64_t>(80000, chunk_samples / 2), 1600});
         } else if (mode == audio::AudioChunkMode::Vad) {
-            const auto spans = audio::plan_vad_audio_chunks(audio_input, vad_session(),
-                                                            {static_cast<int64_t>(seconds * audio_input.sample_rate),
-                                                             audio_input.sample_rate / 2, audio_input.sample_rate / 4});
+            // GigaAM-v4 follows transcribe_longform: merge pauses up to 0.7 s, pad 0.2 s; v3 keeps 0.5 s / 0.25 s.
+            const int rate = audio_input.sample_rate;
+            const audio::VadAudioChunkOptions vad_options = assets_->zapformer
+                ? audio::VadAudioChunkOptions{static_cast<int64_t>(seconds * rate), rate * 7 / 10, rate / 5}
+                : audio::VadAudioChunkOptions{static_cast<int64_t>(seconds * rate), rate / 2, rate / 4};
+            const auto spans = audio::plan_vad_audio_chunks(audio_input, vad_session(), vad_options);
             const double ratio = 16000.0 / audio_input.sample_rate;
             for (const auto & span : spans) {
                 chunks.push_back({std::llround(span.start_sample * ratio), std::llround(span.end_sample * ratio)});
@@ -686,8 +689,13 @@ private:
                 throw std::runtime_error("GigaAM audio_chunk_mode=vad requires gigaam_asr.vad_model_path");
             }
             auto model = runtime::make_default_registry().load(std::filesystem::path(*path));
-            auto session = model->create_task_session({runtime::VoiceTaskKind::Vad, runtime::RunMode::Offline},
-                                                      {options().backend, {}});
+            runtime::SessionOptions vad_options{options().backend, {}};
+            if (assets_->zapformer && model->metadata().family == "silero_vad") {
+                // transcribe_longform's speech detection: hysteresis 0.5 / 0.35, speech and pauses from 0.1 s.
+                vad_options.options = {{"threshold", "0.5"}, {"neg_threshold", "0.35"},
+                                       {"min_speech_duration_ms", "100"}, {"min_silence_duration_ms", "100"}};
+            }
+            auto session = model->create_task_session({runtime::VoiceTaskKind::Vad, runtime::RunMode::Offline}, vad_options);
             auto * offline = dynamic_cast<runtime::IOfflineVoiceTaskSession *>(session.get());
             if (!offline) {
                 throw std::runtime_error("GigaAM VAD model must provide an offline VAD session");
