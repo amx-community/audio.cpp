@@ -2686,6 +2686,7 @@ audiocpp_add_model(gigaam_asr
     SOURCES
         src/models/gigaam_asr/assets.cpp
         src/models/gigaam_asr/frontend.cpp
+        src/models/gigaam_asr/hotwords.cpp
         src/models/gigaam_asr/weights.cpp
         src/models/gigaam_asr/runtime.cpp
         src/models/gigaam_asr/zapformer.cpp
