@@ -115,7 +115,9 @@ For CPU inference, use `--backend cpu --threads 8`. Long recordings are split
 automatically and the chunk transcripts are joined in order.
 Add `--words-out words.json` to enable and save word timestamps. Add
 `--segments-out segments.json` to save the longform chunk boundaries and text.
-Word timestamps come from decoder token emission frames, not forced alignment.
+Word timestamps come from decoder token emission frames, not forced alignment. For GigaAM-v4 each word also has a
+`confidence`: the geometric mean of the softmax probabilities of its tokens when they were emitted (on two hours of
+English podcasts, 53 % of the words below 0.5 were wrong against 2.3 % overall).
 
 For GigaAM-v4, VAD segmentation follows `transcribe_longform`: speech from 0.1 s with hysteresis 0.5 / 0.35, pauses
 up to 0.7 s merged, 0.2 s of padding, segments of at most 30 s (with Silero in place of GigaAM's own VAD model). On
