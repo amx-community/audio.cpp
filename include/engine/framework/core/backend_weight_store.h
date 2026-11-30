@@ -6,12 +6,15 @@
 #include "engine/framework/core/module.h"
 #include "engine/framework/debug/trace.h"
 
+#include <ggml-alloc.h>
 #include <ggml-backend.h>
 #include <ggml.h>
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <memory>
@@ -62,6 +65,9 @@ public:
     ~BackendWeightStore() {
         if (buffer_ != nullptr) {
             ggml_backend_buffer_free(buffer_);
+        }
+        if (amx_buffer_ != nullptr) {
+            ggml_backend_buffer_free(amx_buffer_);
         }
     }
 
@@ -253,6 +259,9 @@ public:
         if (buffer_ != nullptr) {
             throw std::runtime_error(name_ + " weights were already uploaded");
         }
+        if (buffer_type_ == nullptr) {
+            allocate_amx_weights();  // fork patch: AUDIOCPP_AMX_STORES (Q8_0 matrices into ggml's AMX buffer)
+        }
         buffer_ = buffer_type_ != nullptr
             ? ggml_backend_alloc_ctx_tensors_from_buft(ctx_.get(), buffer_type_)
             : ggml_backend_alloc_ctx_tensors(ctx_.get(), backend_);
@@ -279,7 +288,7 @@ public:
 
 private:
     void upload_pending() {
-        if (buffer_ == nullptr) {
+        if (buffer_ == nullptr) {  // fork patch: an all-AMX store would land here; the timing logs below need a buffer
             throw std::runtime_error("failed to allocate " + name_ + " backend weight buffer");
         }
         ggml_backend_buffer_set_usage(buffer_, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
@@ -322,6 +331,87 @@ private:
             pending_.clear();
             pending_.shrink_to_fit();
         }
+    }
+
+    // AMX (fork patch): with AUDIOCPP_AMX_STORES set to a comma list of store names (or "all"), Q8_0 matrices of those
+    // stores go to ggml's AMX extra buffer type, so their MUL_MATs run on AMX-INT8 tiles (same Q8_0 activation
+    // quantization as the default AVX512-VNNI path). ggml uses AMX only for weights in that buffer; without the
+    // variable nothing changes. Only 2-D Q8_0 tensors with both dims divisible by 32 qualify (TILE_K and 2*TILE_N);
+    // such weights must be consumed by MUL_MAT only: the buffer repacks them and has no get_tensor.
+    bool amx_enabled_for_store() const {
+        const char * env = std::getenv("AUDIOCPP_AMX_STORES");
+        if (env == nullptr || backend_type_ != BackendType::Cpu) {
+            return false;
+        }
+        const std::string list = std::string(",") + env + ",";
+        return list == ",all," || list.find("," + name_ + ",") != std::string::npos;
+    }
+
+    static ggml_backend_buffer_type_t amx_buffer_type() {
+        // through the device registry, not ggml_backend_cpu_reg(): with GGML_BACKEND_DL the CPU backend is a loaded module
+        ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        ggml_backend_reg_t reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        auto get_extra = reg == nullptr ? nullptr : reinterpret_cast<ggml_backend_dev_get_extra_bufts_t>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_extra_bufts"));
+        if (get_extra == nullptr) {
+            return nullptr;
+        }
+        for (ggml_backend_buffer_type_t * buft = get_extra(dev); buft != nullptr && *buft != nullptr; ++buft) {
+            if (std::string_view(ggml_backend_buft_name(*buft)) == "AMX") {
+                return *buft;
+            }
+        }
+        return nullptr;
+    }
+
+    static bool amx_eligible(const ggml_tensor * t) {
+        return t->type == GGML_TYPE_Q8_0 && ggml_n_dims(t) == 2 && t->ne[0] % 32 == 0 && t->ne[1] % 32 == 0;
+    }
+
+    void allocate_amx_weights() {
+        if (!amx_enabled_for_store()) {
+            return;
+        }
+        ggml_backend_buffer_type_t buft = amx_buffer_type();
+        if (buft == nullptr) {
+            std::fprintf(stderr, "[amx] %s: AMX buffer type not available, using the default buffer\n", name_.c_str());
+            return;
+        }
+        const size_t align = ggml_backend_buft_get_alignment(buft);
+        size_t total = 0;
+        int count = 0;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx_.get()); t != nullptr; t = ggml_get_next_tensor(ctx_.get(), t)) {
+            if (t->data == nullptr && t->view_src == nullptr && amx_eligible(t)) {
+                total += GGML_PAD(ggml_backend_buft_get_alloc_size(buft, t), align);
+                ++count;
+            }
+        }
+        if (count == 0) {
+            return;
+        }
+        amx_buffer_ = ggml_backend_buft_alloc_buffer(buft, total);
+        if (amx_buffer_ == nullptr) {
+            throw std::runtime_error("failed to allocate " + name_ + " AMX weight buffer");
+        }
+        ggml_backend_buffer_set_usage(amx_buffer_, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_tallocr talloc = ggml_tallocr_new(amx_buffer_);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx_.get()); t != nullptr; t = ggml_get_next_tensor(ctx_.get(), t)) {
+            if (t->data == nullptr && t->view_src == nullptr && amx_eligible(t)) {
+                if (ggml_tallocr_alloc(&talloc, t) != GGML_STATUS_SUCCESS) {
+                    throw std::runtime_error("failed to place " + name_ + " tensor in the AMX buffer");
+                }
+            }
+        }
+        std::fprintf(stderr, "[amx] %s: %d Q8_0 tensors, %.1f MiB in the AMX buffer\n", name_.c_str(), count, total / 1048576.0);
+    }
+
+    bool all_tensors_allocated() const {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx_.get()); t != nullptr; t = ggml_get_next_tensor(ctx_.get(), t)) {
+            if (t->data == nullptr && t->view_src == nullptr) {
+                return false;
+            }
+        }
+        return true;
     }
 
     struct GgmlContextDeleter {
@@ -568,6 +658,7 @@ private:
     UploadRetention retention_;
     std::unique_ptr<ggml_context, GgmlContextDeleter> ctx_;
     ggml_backend_buffer_t buffer_ = nullptr;
+    ggml_backend_buffer_t amx_buffer_ = nullptr;
     std::vector<PendingUpload> pending_;
 };
 
