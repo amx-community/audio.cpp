@@ -554,7 +554,9 @@ private:
 
     std::string piece_text(int32_t id, size_t head) const {
         const auto & pieces = assets_->pieces_for(head);
-        return pieces.empty() ? assets_->characters.at(static_cast<size_t>(id)) : pieces.at(static_cast<size_t>(id)).text;
+        if (!pieces.empty()) return pieces.at(static_cast<size_t>(id)).text;
+        const auto & vocabulary = assets_->head_characters.empty() ? assets_->characters : assets_->head_characters.at(head);
+        return vocabulary.at(static_cast<size_t>(id));
     }
     std::string piece_text(int32_t id) const { return piece_text(id, head_); }
 

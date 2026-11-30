@@ -77,6 +77,14 @@ void load_zapformer_weights(GigaAMWeights & out, const GigaAMAssets & assets, co
     const auto load_head = [&](size_t index, GigaAMHeadWeights & hw) {
         const auto h = "heads." + assets.head_names.at(index);
         hw.head = index;
+        if (!assets.rnnt) {
+            const auto classes = assets.classes_for(index);
+            hw.ctc = modules::LinearWeights{
+                store.load_tensor_as_shape(source, h + ".decoder_layers.0.weight", type, {classes, z.embed_dim, 1},
+                    core::TensorShape::from_dims({classes, z.embed_dim})),
+                store.load_f32_tensor(source, h + ".decoder_layers.0.bias", {classes})};
+            return;
+        }
         hw.predictor = binding::lstm_cell_from_source(store, source, h + ".decoder.lstm", 0,
             assets.predictor_hidden, assets.predictor_hidden, type);
         hw.embedding = store.load_tensor(source, h + ".decoder.embed.weight", type,
@@ -88,6 +96,7 @@ void load_zapformer_weights(GigaAMWeights & out, const GigaAMAssets & assets, co
     GigaAMHeadWeights primary;
     load_head(head, primary);
     out.head = head;
+    out.ctc = primary.ctc;
     out.predictor = primary.predictor;
     out.embedding = primary.embedding;
     out.joint_encoder = primary.joint_encoder;

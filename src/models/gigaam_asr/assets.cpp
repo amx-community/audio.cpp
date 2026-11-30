@@ -46,9 +46,10 @@ std::string GigaAMAssets::decode(const std::vector<int32_t> & ids, size_t head) 
     if (!head_tokens.empty()) {
         return tokenizers::decode_sentencepiece(head_tokens, ids);
     }
+    const auto & vocabulary = head_characters.empty() ? characters : head_characters.at(head);
     std::string text;
     for (const auto id : ids) {
-        text += characters.at(static_cast<size_t>(id));
+        text += vocabulary.at(static_cast<size_t>(id));
     }
     return text;
 }
@@ -175,8 +176,25 @@ void load_zapformer_config(GigaAMAssets & out, const io::json::Value & config) {
         if (head == nullptr) {
             continue;
         }
-        if (json::require_string(*head, "_target_").find("RNNTHead") == std::string::npos) {
-            throw std::runtime_error("GigaAM-v4 port supports RNN-T heads only");
+        const auto target = json::require_string(*head, "_target_");
+        if (target.find("CTCHead") != std::string::npos) {
+            // ctc revision: a 1x1 convolution to the head's characters, greedy CTC.
+            if (json::require_i64(*head, "feat_in") != z.embed_dim || (!out.head_names.empty() && out.rnnt)) {
+                throw std::runtime_error("GigaAM-v4 CTC heads must match the encoder width and not mix with RNN-T heads");
+            }
+            const auto classes = json::require_i64(*head, "num_classes");
+            auto vocabulary = json::require_string_array(decodings.require(name), "vocabulary");
+            if (static_cast<int64_t>(vocabulary.size()) + 1 != classes) {
+                throw std::runtime_error("GigaAM CTC vocabulary size does not match the classifier");
+            }
+            out.head_characters.push_back(std::move(vocabulary));
+            out.head_classes.push_back(classes);
+            if (out.head_names.empty()) out.classes = classes;
+            out.head_names.push_back(name);
+            continue;
+        }
+        if (target.find("RNNTHead") == std::string::npos || !out.head_characters.empty()) {
+            throw std::runtime_error("GigaAM-v4 heads must be all RNN-T or all CTC");
         }
         const auto & predictor = head->require("decoder");
         const auto & joint = head->require("joint");
@@ -208,7 +226,10 @@ void load_zapformer_config(GigaAMAssets & out, const io::json::Value & config) {
     if (out.head_names.empty()) {
         throw std::runtime_error("GigaAM-v4 checkpoint has no e2e or raw head");
     }
-    out.rnnt = true;
+    out.rnnt = out.head_characters.empty();
+    if (!out.rnnt) {
+        out.classes = out.head_classes.front();
+    }
 }
 
 // Dual-mode Zapformer checkpoints list their chunk sizes (encoder frames, -1 = full context) with an attention window

@@ -27,12 +27,14 @@ use the `gigaam_asr` family. All are released under the MIT license.
 | `ai-sage/GigaAM-Multilingual` | `large_ctc` | `gigaam-multilingual-large-ctc-f16.gguf` |
 | `ai-sage/GigaAM-v4` | `rnnt` | `gigaam-v4-rnnt-f16.gguf` (encoder F16 as stored, heads F32: `--type orig`) |
 | `ai-sage/GigaAM-v4` | `rnnt` | `gigaam-v4-rnnt-q8_0.gguf` (encoder matrices Q8_0, heads F32: `--type q8_0`) |
+| `ai-sage/GigaAM-v4` | `ctc` | `gigaam-v4-ctc-f16.gguf` (`--type orig`), `gigaam-v4-ctc-q8_0.gguf` (`--type q8_0`) |
 
 E2E variants restore punctuation and capitalization. GigaAM-v4 uses a Zapformer
 encoder shared by two RNN-T heads in one package: `e2e` (punctuation and
 capitalization, default) and `raw` (normalized lowercase text); select one with
 `--session-option gigaam_asr.head=raw`. Both the full-context mode and streaming
-(160/320/640 ms future context, see [Streaming](#streaming)) are ported; the `ctc` revision is not.
+(160/320/640 ms future context, see [Streaming](#streaming)) are ported, for both revisions: `rnnt` (RNN-T heads)
+and `ctc` (CTC heads with character vocabularies, the same Zapformer encoder trained separately).
 GigaAM-v4 packages are not published for the model manager yet; convert them locally as shown below,
 or download converted F16 and Q8_0 files from
 [amx-community/GigaAM-v4-GGUF](https://huggingface.co/amx-community/GigaAM-v4-GGUF). Select the checkpoint by
