@@ -120,6 +120,19 @@ with the bonus-only automaton of Phonon-2's hotwords. On two hours of English te
 guest names raised the correctly written occurrences of the most frequent ones (3 → 6 of 6, 12 → 15 of 17, 40 → 43 of
 44) while the WER stayed the same (6.02 → 5.98 %, raw head 5.67 → 5.64 %).
 
+Beam search (`--request-option beam_size=4`) is fork-only, not in the reference: `modeling_gigaam.py` decodes greedily
+(`RNNTGreedyDecoding`), and so does this runtime by default (`beam_size=1`). It applies to the RNN-T heads of offline and
+chunked offline decoding (a chunked file is beam-decoded once, after its last chunk); streaming stays greedy and rejects
+the option. Each hypothesis keeps its own predictor state, up to 3 symbols are expanded per frame, identical token
+sequences are merged, and hotword bonuses are added to the scores of expansions; word timestamps and confidences come
+from the best hypothesis. With GigaAM's VAD on the same podcasts (F16), 4 beams lowered the WER from 5.93 to 5.46 %
+(e2e) and from 5.65 to 5.53 % (raw), mostly by keeping short words the greedy search drops; on an hour of Golos
+commands it gave 4.98 against 4.82 %. With the twelve hotwords, beam search wrote 99 of the 106 occurrences correctly
+(greedy with hotwords 90, beam alone 79, greedy alone 75) at 5.53 % WER (e2e). The option is declared in this
+repository's `model_specs/gigaam_asr.json`; GGUFs that embed an older spec accept it in deployment builds
+(`-DAUDIOCPP_DEPLOYMENT_BUILD=ON`, which use the built-in specs), from a directory with `model_specs/`, or with
+`--model-spec-override`.
+
 Word timestamps come from decoder token emission frames, not forced alignment. For GigaAM-v4 each word also has a
 `confidence`: the geometric mean of the softmax probabilities of its tokens when they were emitted (on two hours of
 English podcasts, 53 % of the words below 0.5 were wrong against 2.3 % overall).
