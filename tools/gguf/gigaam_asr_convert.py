@@ -54,20 +54,21 @@ def normalize_zapformer_encoder(encoder):
 
 
 def convert_zapformer(args, cfg):
-    """Convert dual-head RNN-T snapshots for GigaAM-v4 and Multilingual-v2.
+    """Convert dual-head Zapformer snapshots: GigaAM-v4 (rnnt or ctc revision) and Multilingual-v2 (RNN-T).
 
     Stages tensors without running model code: drops the "model." prefix and the RoPE tables, stores scalars as [1],
     adds "<stack>.proj.weight_t" (the transposed OrthogonalLinear used by the stack bypass) and embeds the config, with
-    the per-stack encoder settings as integer arrays, and both SentencePiece tokenizers.
+    the per-stack encoder settings as integer arrays, and both SentencePiece tokenizers (the ctc revision has
+    character vocabularies in its config instead).
     """
     import numpy as np
     from safetensors.numpy import load_file, save_file
 
     if not cfg.get("encoder", {}).get("_target_", "").endswith("ZapformerEncoder") or "heads" not in cfg:
         raise ValueError("Expected a GigaAM dual-head Zapformer ASR snapshot")
-    for name, head in cfg["heads"].items():
-        if not head["_target_"].endswith("RNNTHead"):
-            raise ValueError(f"Only RNN-T heads are supported for now, got {head['_target_']} for {name}")
+    kinds = {head["_target_"].rsplit(".", 1)[-1] for head in cfg["heads"].values()}
+    if kinds not in ({"RNNTHead"}, {"CTCHead"}):
+        raise ValueError(f"Expected all RNN-T or all CTC heads, got {sorted(kinds)}")
     normalize_zapformer_encoder(cfg["encoder"])
 
     state = load_file(str(args.source / "model.safetensors"))
@@ -89,6 +90,8 @@ def convert_zapformer(args, cfg):
     save_file(tensors, str(args.staging_dir / "model.safetensors"))
     tokenizers = []
     for name, decoding in cfg["decodings"].items():
+        if not decoding.get("model_path"):  # CTC heads: vocabulary in the config
+            continue
         file = Path(decoding["model_path"]).name
         decoding["model_path"] = file
         tokenizers.append(file)

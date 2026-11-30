@@ -179,13 +179,11 @@ struct GigaAMRuntime::Impl {
             }
         }
         auto x = build_zapformer_encoder(ctx, state->inputs, config, weights.zapformer);
-        state->encoded = modules::LinearModule({config.embed_dim, head.joint_hidden, true})
-            .build(ctx, x, weights.joint_encoder);
+        const int64_t padded = x.shape.at(1);  // every row's padded frames, packed
+        state->encoded = head_output(ctx, x, padded, weights.head, weights.joint_encoder, weights.ctc);
         encoder->output(state->encoded);
         for (const auto & extra : weights.extra_heads) {
-            state->extra_encoded.push_back(
-                modules::LinearModule({config.embed_dim, assets.heads.at(extra.head).joint_hidden, true})
-                    .build(ctx, x, extra.joint_encoder));
+            state->extra_encoded.push_back(head_output(ctx, x, padded, extra.head, extra.joint_encoder, extra.ctc));
             encoder->output(state->extra_encoded.back());
         }
         encoder->allocate();
@@ -205,6 +203,36 @@ struct GigaAMRuntime::Impl {
         return result;
     }
 
+    // What a head needs from the shared Zapformer encoder output [1, frames, embed]: the RNN-T joint encoder
+    // projection, or the CTC labels (argmax of the 1x1 convolution), I32 [frames].
+    TensorValue head_output(core::ModuleBuildContext & ctx, const TensorValue & x, int64_t frames, size_t index,
+        const modules::LinearWeights & joint_encoder, const modules::LinearWeights & ctc) const {
+        const int64_t embed = assets.zapformer_encoder.embed_dim;
+        const auto & spec = assets.heads.at(index);
+        if (assets.rnnt) {
+            return modules::LinearModule({embed, spec.joint_hidden, true}).build(ctx, x, joint_encoder);
+        }
+        const int64_t classes = spec.classes;
+        auto logits = modules::LinearModule({embed, classes, true}).build(ctx, x, ctc);
+        logits = core::reshape_tensor(ctx, logits, TensorShape::from_dims({frames, classes}));
+        return core::wrap_tensor(ggml_argmax(ctx.ggml, logits.tensor), TensorShape::from_dims({frames}), GGML_TYPE_I32);
+    }
+
+    // Greedy CTC over `steps` labels, continuing from `previous` (the last label of the stream so far, blank at the
+    // start), as CTCGreedyDecoding.decode_labels with a stream state.
+    static void decode_ctc(const int32_t * labels, int64_t steps, int32_t blank, int64_t frame_offset,
+        bool timestamps, int32_t & previous, std::vector<int32_t> & ids, std::vector<int64_t> & frames) {
+        for (int64_t t = 0; t < steps; ++t) {
+            const int32_t label = labels[t];
+            if (label != blank && label != previous) {
+                ids.push_back(label);
+                if (timestamps) frames.push_back(frame_offset + t);
+            }
+            previous = label;
+        }
+    }
+    std::vector<int32_t> ctc_previous;  // per head: session's head first, then extra heads
+
     std::vector<GigaAMDecodedTokens> infer_batch(const std::vector<GigaAMBatchRow> & rows) {
         if (!assets.zapformer || rows.empty() || rows.size() > 8) {
             throw std::runtime_error("GigaAM batching requires 1 to 8 Zapformer inputs");
@@ -223,23 +251,35 @@ struct GigaAMRuntime::Impl {
         const auto encoder_start = std::chrono::steady_clock::now();
         encoder.graph->compute();
         const double encoder_ms = debug::elapsed_ms(encoder_start);
-        const auto projected = core::read_tensor_f32(encoder.encoded.tensor);
-        std::vector<std::vector<float>> extra;
-        for (const auto & t : encoder.extra_encoded) extra.push_back(core::read_tensor_f32(t.tensor));
+        // Every head's output is packed row after row: RNN-T joint projections, or CTC labels.
+        std::vector<const TensorValue *> outputs{&encoder.encoded};
+        for (const auto & t : encoder.extra_encoded) outputs.push_back(&t);
+        std::vector<std::vector<float>> projected;
+        std::vector<std::vector<int32_t>> labels;
+        for (const auto * t : outputs) {
+            if (assets.rnnt) projected.push_back(core::read_tensor_f32(t->tensor));
+            else labels.push_back(core::read_tensor_i32(t->tensor));
+        }
         std::vector<GigaAMDecodedTokens> results(rows.size());
-        int64_t offset = 0;  // in encoder frames: every head's projection is packed row after row
+        int64_t offset = 0;  // in encoder frames
         for (size_t i = 0; i < rows.size(); ++i) {
             auto & result = results[i];
             result.encoder_frames = zapformer_encoder_frames(lengths[i]);
             result.encoder_ms = encoder_ms;
             reset_decoders();
-            decode_frames(head_decoders[0], projected.data() + offset * head.joint_hidden, result.encoder_frames, 0,
-                rows[i].timestamps, result.ids, result.frames);
-            result.extra_heads.resize(extra.size());
-            for (size_t j = 0; j < extra.size(); ++j) {
-                decode_frames(head_decoders[j + 1], extra[j].data() + offset * head_decoders[j + 1].spec->joint_hidden,
-                    result.encoder_frames, 0, rows[i].timestamps, result.extra_heads[j].ids,
-                    result.extra_heads[j].frames);
+            result.extra_heads.resize(outputs.size() - 1);
+            for (size_t h = 0; h < outputs.size(); ++h) {
+                auto & ids = h == 0 ? result.ids : result.extra_heads[h - 1].ids;
+                auto & frames = h == 0 ? result.frames : result.extra_heads[h - 1].frames;
+                if (assets.rnnt) {
+                    decode_frames(head_decoders[h], projected[h].data() + offset * head_decoders[h].spec->joint_hidden,
+                        result.encoder_frames, 0, rows[i].timestamps, ids, frames);
+                } else {
+                    const size_t index = h == 0 ? weights.head : weights.extra_heads[h - 1].head;
+                    decode_ctc(labels[h].data() + offset, result.encoder_frames,
+                        static_cast<int32_t>(assets.heads.at(index).classes - 1), 0, rows[i].timestamps,
+                        ctc_previous[h], ids, frames);
+                }
             }
             offset += zapformer_padded_frames(assets.zapformer_encoder, lengths[i]);
             result.inference_ms = debug::elapsed_ms(start);
@@ -369,11 +409,30 @@ struct GigaAMRuntime::Impl {
 
     void reset_decoders() {
         for (auto & d : head_decoders) reset_decoder(d);
+        ctc_previous.assign(1 + weights.extra_heads.size(), -1);
+        ctc_previous[0] = static_cast<int32_t>(assets.heads.at(weights.head).classes - 1);
+        for (size_t i = 0; i < weights.extra_heads.size(); ++i) {
+            ctc_previous[i + 1] = static_cast<int32_t>(assets.heads.at(weights.extra_heads[i].head).classes - 1);
+        }
     }
 
     // Every head over the same frames: the session's head into result.ids, the others into result.extra_heads.
     void decode_heads(const TensorValue & primary, const std::vector<TensorValue> & extra, int64_t steps,
         int64_t frame_offset, bool timestamps, GigaAMDecodedTokens & result) {
+        if (!assets.rnnt) {
+            result.extra_heads.resize(extra.size());
+            const auto run = [&](const TensorValue & labels, size_t index, size_t head_index, std::vector<int32_t> & ids,
+                                 std::vector<int64_t> & frames) {
+                decode_ctc(core::read_tensor_i32(labels.tensor).data(), steps,
+                    static_cast<int32_t>(assets.heads.at(head_index).classes - 1),
+                    frame_offset, timestamps, ctc_previous[index], ids, frames);
+            };
+            run(primary, 0, weights.head, result.ids, result.frames);
+            for (size_t i = 0; i < extra.size(); ++i) {
+                run(extra[i], i + 1, weights.extra_heads[i].head, result.extra_heads[i].ids, result.extra_heads[i].frames);
+            }
+            return;
+        }
         const auto projected = core::read_tensor_f32(primary.tensor);
         decode_frames(head_decoders[0], projected.data(), steps, frame_offset, timestamps, result.ids, result.frames);
         result.extra_heads.resize(extra.size());
@@ -411,13 +470,12 @@ struct GigaAMRuntime::Impl {
             state->graph = std::make_unique<Graph>(execution, 1024 + 384 * layers, "gigaam_asr.stream_encoder");
             auto ctx = state->graph->build_context();
             state->encoder = build_zapformer_stream_encoder(ctx, assets.zapformer_encoder, config, weights.zapformer);
-            state->projected = modules::LinearModule({assets.zapformer_encoder.embed_dim, head.joint_hidden, true})
-                .build(ctx, state->encoder.encoded, weights.joint_encoder);
+            state->projected = head_output(ctx, state->encoder.encoded, config.chunk, weights.head,
+                weights.joint_encoder, weights.ctc);
             state->graph->output(state->projected);
             for (const auto & extra : weights.extra_heads) {
-                state->extra_projected.push_back(modules::LinearModule(
-                    {assets.zapformer_encoder.embed_dim, assets.heads.at(extra.head).joint_hidden, true})
-                        .build(ctx, state->encoder.encoded, extra.joint_encoder));
+                state->extra_projected.push_back(
+                    head_output(ctx, state->encoder.encoded, config.chunk, extra.head, extra.joint_encoder, extra.ctc));
                 state->graph->output(state->extra_projected.back());
             }
             for (auto * update : state->encoder.updates) {
@@ -482,7 +540,6 @@ struct GigaAMRuntime::Impl {
                 if (timestamps) result.frames.push_back(span.start_frame);
             }
         } else {
-            // Zapformer output keeps its even padding past encoder.steps.
             reset_decoders();
             decode_heads(encoded, encoder.extra_encoded, encoder.steps, 0, timestamps, result);
         }
