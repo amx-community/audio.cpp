@@ -110,6 +110,12 @@ public:
     void stream_begin(const ZapformerStreamConfig & config, const std::vector<float> & language);
     // Hotword bonuses for the session's head (RNN-T), until replaced; nullptr turns them off.
     void set_hotwords(std::shared_ptr<const HotwordAutomaton> hotwords);
+    // Fork-only (not in the reference, which decodes greedily): beam search with `beam` hypotheses for the RNN-T
+    // heads of offline decoding; 1 = greedy. While collecting, stream_chunk only stores the projected frames
+    // (chunked offline) and stream_finish beam-decodes them at once.
+    void set_beam_size(int beam);
+    void set_beam_collect(bool collect);
+    GigaAMDecodedTokens stream_finish(bool timestamps = false);
     GigaAMDecodedTokens stream_chunk(const float * mel, int64_t mel_frames, bool timestamps = false);
 
 private:
