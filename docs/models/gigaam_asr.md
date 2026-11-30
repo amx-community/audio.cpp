@@ -117,6 +117,12 @@ Add `--words-out words.json` to enable and save word timestamps. Add
 `--segments-out segments.json` to save the longform chunk boundaries and text.
 Word timestamps come from decoder token emission frames, not forced alignment.
 
+For GigaAM-v4, VAD segmentation follows `transcribe_longform`: speech from 0.1 s with hysteresis 0.5 / 0.35, pauses
+up to 0.7 s merged, 0.2 s of padding, segments of at most 30 s (with Silero in place of GigaAM's own VAD model). On
+two hours of English podcasts with a manual reference it matched `transcribe_longform` (WER 5.97 against 5.92 %,
+raw head 5.65 against 5.65 %); on an hour of Golos commands it was 0.36 points behind (5.18 against 4.82 %), and
+both clearly ahead of the quiet-energy chunking (6.4 %).
+
 For VAD-based segmentation, set `--request-option audio_chunk_mode=vad` and
 `--session-option gigaam_asr.vad_model_path=/path/to/vad-model`. The selected
 VAD must support the input sample rate. For example, the bundled Silero weights
