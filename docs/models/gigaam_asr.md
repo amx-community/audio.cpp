@@ -124,11 +124,26 @@ Word timestamps come from decoder token emission frames, not forced alignment. F
 `confidence`: the geometric mean of the softmax probabilities of its tokens when they were emitted (on two hours of
 English podcasts, 53 % of the words below 0.5 were wrong against 2.3 % overall).
 
-For GigaAM-v4, VAD segmentation follows `transcribe_longform`: speech from 0.1 s with hysteresis 0.5 / 0.35, pauses
-up to 0.7 s merged, 0.2 s of padding, segments of at most 30 s (with Silero in place of GigaAM's own VAD model). On
-two hours of English podcasts with a manual reference it matched `transcribe_longform` (WER 5.97 against 5.92 %,
-raw head 5.65 against 5.65 %); on an hour of Golos commands it was 0.36 points behind (5.18 against 4.82 %), and
-both clearly ahead of the quiet-energy chunking (6.4 %).
+GigaAM-v4's own long-form VAD (`vad.safetensors` and `vad_config.json` in the model repository: a small rotary
+Conformer scoring speech every 40 ms; the Multilingual-v2 repository ships the same files) converts with `--vad`:
+
+```bash
+python tools/gguf/gigaam_asr_convert.py models/GigaAM-v4-rnnt models/GigaAM-ASR-GGUF/gigaam-v4-vad.gguf \
+  --vad --staging-dir models/GigaAM-v4-rnnt/converted-vad --converter build/bin/audiocpp_gguf
+```
+
+With it in `gigaam_asr.vad_model_path`, `audio_chunk_mode=vad` is `transcribe_longform`: the same speech
+probabilities, hysteresis 0.5 / 0.35, long speech cut at its least likely frame, pauses up to 0.7 s merged, 0.2 s of
+padding, segments of at most `audio_chunk_duration_sec` (30 s). The segment boundaries equal `transcribe_longform`'s
+on 1244 of 1244 segments (two hours of English podcasts and an hour of Golos commands), and so does the WER: 5.93
+against 5.92 % (e2e) and 5.65 against 5.65 % (raw) on the podcasts, 4.82 against 4.82 % on Golos. `endpoint_silence_ms`
+works with it too (the model is not a streaming one, so it scores the last seconds every 160 ms), but for endpoints
+the streaming Silero VAD is the better choice: with 320 ms chunks and 500 ms endpoints it gave 5.85 against 6.03 % WER
+on Golos and 7.00 against 7.23 % on the podcasts (e2e), and 5.21 against 5.44 % on Golos with 640 ms chunks.
+
+Any other VAD family can be used instead, e.g. the bundled Silero; for GigaAM-v4 it gets the same settings (speech
+from 0.1 s with hysteresis 0.5 / 0.35, pauses up to 0.7 s merged, 0.2 s of padding). On the same sets Silero gave
+5.97 % (e2e), 5.65 % (raw) and 5.18 %, and the quiet-energy chunking without a VAD 6.0, 5.7 and 6.4 %.
 
 For VAD-based segmentation, set `--request-option audio_chunk_mode=vad` and
 `--session-option gigaam_asr.vad_model_path=/path/to/vad-model`. The selected
