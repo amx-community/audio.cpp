@@ -106,6 +106,8 @@ public:
             runtime::find_option(request.options, {"return_timestamps"}).value_or("false"), "return_timestamps");
         token_timestamps_ = parse_timestamp_unit(request);
         runtime_->set_hotwords(hotwords_for(request));
+        beam_size_ = parse_beam_size(request);
+        runtime_->set_beam_size(beam_size_);
         const auto mono = audio::convert_interleaved_audio_to_mono_linear_resampled(
             audio_input.samples, audio_input.sample_rate, audio_input.channels, 16000);
         const auto mode = audio::parse_audio_chunk_mode(request.options);
@@ -236,6 +238,10 @@ protected:
             runtime::find_option(request.options, {"return_timestamps"}).value_or("false"), "return_timestamps");
         token_timestamps_ = parse_timestamp_unit(request);
         runtime_->set_hotwords(hotwords_for(request));
+        if (parse_beam_size(request) > 1) {
+            throw std::runtime_error("GigaAM beam_size applies to offline decoding; streaming decodes greedily");
+        }
+        runtime_->set_beam_size(1);
         const auto endpoint = runtime::find_option(request.options, {"endpoint_silence_ms"});
         stream_endpoint_ms_ = endpoint ? std::stoll(*endpoint) : 0;
         if (stream_endpoint_ms_ < 0) {
@@ -647,6 +653,16 @@ private:
             static_cast<int32_t>(assets_->heads.at(head_).classes - 1), score);
     }
 
+    // Fork-only: beam search over the RNN-T heads (the reference decodes greedily).
+    static int parse_beam_size(const runtime::TaskRequest & request) {
+        const auto value = runtime::find_option(request.options, {"beam_size"});
+        const int beam = value ? std::stoi(*value) : 1;
+        if (beam < 1 || beam > 16) {
+            throw std::runtime_error("GigaAM beam_size must be between 1 and 16");
+        }
+        return beam;
+    }
+
     static bool parse_timestamp_unit(const runtime::TaskRequest & request) {
         const auto unit = runtime::find_option(request.options, {"timestamp_unit"}).value_or("word");
         if (unit != "word" && unit != "token") {
@@ -776,6 +792,7 @@ private:
             }
         }
         runtime_->stream_begin(stream_context_.encoder, language);
+        runtime_->set_beam_collect(beam_size_ > 1);  // beam search runs once over all chunks (stream_finish)
         GigaAMDecodedTokens out;
         const int64_t size = 4 * stream_context_.encoder.chunk;
         for (int64_t offset = 0; offset < frames; offset += size) {
@@ -794,6 +811,16 @@ private:
             out.encoder_frames += part.encoder_frames;
             out.encoder_ms += part.encoder_ms;
             out.inference_ms += part.inference_ms;
+        }
+        if (beam_size_ > 1) {
+            const auto started = std::chrono::steady_clock::now();
+            auto decoded = runtime_->stream_finish(timestamps);
+            runtime_->set_beam_collect(false);
+            out.ids = std::move(decoded.ids);
+            out.frames = std::move(decoded.frames);
+            out.probs = std::move(decoded.probs);
+            out.extra_heads = std::move(decoded.extra_heads);
+            out.inference_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
         }
         return out;
     }
@@ -880,6 +907,7 @@ private:
     std::vector<float> stream_gvad_history_;
     bool stream_gvad_speech_ = false;
     bool gigaam_vad_checked_ = false;
+    int beam_size_ = 1;
     std::unique_ptr<runtime::ILoadedVoiceModel> vad_model_;
     std::unique_ptr<runtime::IOfflineVoiceTaskSession> vad_session_;
 };
