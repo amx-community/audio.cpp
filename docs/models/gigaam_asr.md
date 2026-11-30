@@ -205,7 +205,7 @@ JSON request above to select timestamp or chunking options.
 | Option | Default | Meaning |
 |---|---|---|
 | `weight_type` | `native` | Weight storage override. |
-| `gigaam_asr.head` | `e2e` | Zapformer head: `e2e` or `raw`. Single-head v3 and Multilingual packages ignore it. |
+| `gigaam_asr.head` | `e2e` | Zapformer head: `e2e`, `raw`, or `both` (one encoder pass: the e2e transcript, and the raw text, with words if requested, in `custom_schema_output` `gigaam_asr.heads.v1`). Single-head v3 and Multilingual packages ignore it. |
 | `gigaam_asr.future_context_ms` | streaming: `640`; offline: unset | Zapformer encoder chunk (future context) in ms, one of the checkpoint's streaming contexts (160, 320, 640). Offline sessions use full context unless it is set (see [Streaming](#streaming)). |
 | `gigaam_asr.vad_model_path` | Empty | VAD model path, required for `audio_chunk_mode=vad` and for `endpoint_silence_ms` (the model must support streaming, e.g. Silero). Legacy unprefixed `vad_model_path` remains accepted. |
 
