@@ -4,6 +4,8 @@
 #include "ggml-impl.h"
 #include "binary-ops.h"
 #include "simd-gemm.h"
+#include "fa-amx.h"
+#include "rope-memo.h"
 #include "ggml.h"
 #include "unary-ops.h"
 #include "vec.h"
@@ -6027,7 +6029,19 @@ static void ggml_compute_forward_rope_flt(
                 if (last_i2 != i2) {
                     if (!mrope_used) {
                         const int64_t p = pos[i2];
-                        ggml_rope_cache_init(p, freq_scale, freq_factors, corr_dims, ne0, ext_factor, attn_factor, cache, sin_sign, theta_scale);
+                        if (rope_memo::enabled()) {
+                            // fork patch: memoized rows, see rope-memo.h
+                            rope_memo::key mk;
+                            memset(&mk, 0, sizeof(mk));
+                            mk.freq_scale = freq_scale; mk.ext_factor = ext_factor; mk.attn_factor = attn_factor;
+                            mk.sin_sign = sin_sign; mk.theta_scale = theta_scale; mk.corr0 = corr_dims[0]; mk.corr1 = corr_dims[1];
+                            mk.freq_factors = freq_factors; mk.ne0 = ne0;
+                            rope_memo::get(p, mk, cache, [&](float * out) {
+                                ggml_rope_cache_init(p, freq_scale, freq_factors, corr_dims, ne0, ext_factor, attn_factor, out, sin_sign, theta_scale);
+                            });
+                        } else {
+                            ggml_rope_cache_init(p, freq_scale, freq_factors, corr_dims, ne0, ext_factor, attn_factor, cache, sin_sign, theta_scale);
+                        }
                     }
                     else {
                         const int64_t p_t = pos[i2];
@@ -8904,6 +8918,34 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
     static constexpr int Q_TILE_SZ  = ggml_fa_tile_config::Q;
     static constexpr int KV_TILE_SZ = ggml_fa_tile_config::KV;
 
+#ifdef GGML_FA_AMX
+    // fork patch: AMX-BF16 GEMMs, see fa-amx.h
+    // only where the graph did not ask for F32 attention precision
+    const bool use_amx = fa_amx::enabled() && dst->op_params[3] == GGML_PREC_DEFAULT && DK % 32 == 0 && DV % 32 == 0;
+    uint16_t * amx_Qb = nullptr;
+    uint16_t * amx_Pb = nullptr;
+    uint32_t * amx_Kp = nullptr;
+    uint16_t * amx_Vp = nullptr;
+    float    * amx_tmp = nullptr;
+    uint16_t * amx_rb = nullptr;
+    if (use_amx) {
+        const size_t tb = fa_amx::thread_bytes(DK, DV, nek1);
+        char * p = (char *) params->wdata + params->wsize - (size_t) (ith + 1) * tb;
+        p = (char *) (((uintptr_t) p + 63) & ~(uintptr_t) 63);
+        const int64_t n_pad = (int64_t) fa_amx::pad64(nek1);
+        amx_Qb = (uint16_t *) p;            p += 2 * Q_TILE_SZ * DK;
+        amx_Pb = (uint16_t *) p;            p += 2 * Q_TILE_SZ * KV_TILE_SZ;
+        amx_Kp = (uint32_t *) p;            p += 2 * n_pad * DK;
+        amx_Vp = (uint16_t *) p;            p += 2 * n_pad * DV;
+        amx_tmp = (float *) p;              p += 4 * MAX(DK, DV);
+        amx_rb = (uint16_t *) p;
+        static_assert(Q_TILE_SZ == fa_amx::QT && KV_TILE_SZ == fa_amx::KT, "fa-amx.h tile sizes");
+        fa_amx::load_tile_config();
+    }
+#else
+    const bool use_amx = false;
+#endif
+
     int ir = ir0;
     while (ir < ir1) {
         // q indices for the start of this tile
@@ -8965,6 +9007,41 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
             for (int tq = tile_rows; tq < Q_TILE_SZ; tq++) {
                 memset(Q_f32 + tq * DK, 0, DK * sizeof(float));
             }
+#ifdef GGML_FA_AMX
+            if (use_amx) {
+                // Q pre-scaled, so the KQ scale pass below is skipped
+                for (int tq = 0; tq < Q_TILE_SZ; tq++) {
+                    for (int64_t c = 0; c < DK / 32; c++) {
+                        fa_amx::cvt32(Q_f32 + tq * DK + 32 * c, amx_Qb + tq * DK + 32 * c, scale);
+                    }
+                }
+                fa_amx::head_cache & hc = fa_amx::cache();
+                if (hc.gen != fa_amx::op_gen() || hc.k != k->data || hc.v != v->data ||
+                    hc.ik2 != ik2 || hc.ik3 != ik3 || hc.iv2 != iv2 || hc.iv3 != iv3) {
+                    auto k_row = [&](int64_t kv, float * out) {
+                        const char * kd = (const char *) k->data + kv*nbk1 + ik2*nbk2 + ik3*nbk3;
+                        if (kv_type == GGML_TYPE_F16) {
+                            ggml_fp16_to_fp32_row((const ggml_fp16_t *) kd, out, DK);
+                        } else {
+                            memcpy(out, kd, DK * sizeof(float));
+                        }
+                    };
+                    auto v_row = [&](int64_t kv, float * out) {
+                        const char * vd = (const char *) v->data + kv*nbv1 + iv2*nbv2 + iv3*nbv3;
+                        if (kv_type == GGML_TYPE_F16) {
+                            ggml_fp16_to_fp32_row((const ggml_fp16_t *) vd, out, DV);
+                        } else {
+                            memcpy(out, vd, DV * sizeof(float));
+                        }
+                    };
+                    fa_amx::pack_k(amx_Kp, nek1, DK, k_row, amx_tmp, amx_rb);
+                    fa_amx::pack_v(amx_Vp, nek1, DV, v_row, amx_tmp, amx_rb);
+                    hc.gen = fa_amx::op_gen();
+                    hc.k = k->data; hc.v = v->data;
+                    hc.ik2 = ik2; hc.ik3 = ik3; hc.iv2 = iv2; hc.iv3 = iv3;
+                }
+            }
+#endif
         }
 
         memset(K_f32, 0, DK * KV_TILE_SZ * sizeof(float));
@@ -8995,6 +9072,12 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                 }
             }
 
+#ifdef GGML_FA_AMX
+            if (use_amx) {
+                fa_amx::qk(KQ, amx_Qb, amx_Kp, DK, ic);
+            } else
+#endif
+            {
             // Pack K tile transposed: K_f32[dk][kv] so KV_TILE is contiguous (SIMD dim)
             // Zero-pad the last tile so the GEMM always operates on KV_TILE_SZ columns
             for (int tk = 0; tk < kv_tile; tk++) {
@@ -9014,6 +9097,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
             memset(KQ, 0, Q_TILE_SZ * KV_TILE_SZ * sizeof(float));
             simd_gemm(KQ, (const float *)Q_q, K_f32, Q_TILE_SZ, DK, KV_TILE_SZ);
             ggml_vec_scale_f32(Q_TILE_SZ * KV_TILE_SZ, KQ, scale);
+            }
 
             // Set padded KQ entries to -inf so softmax gives them zero weight
             if (kv_tile < KV_TILE_SZ) {
@@ -9062,7 +9146,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
 
             // V accumulation: VKQ32 += softmax(KQ) * V
             // Pack V tile to contiguous F32, zero-padded
-            for (int tk = 0; tk < kv_tile; tk++) {
+            for (int tk = 0; tk < kv_tile && !use_amx; tk++) {
                 const char * v_data = (const char *)v->data + (ic + tk)*nbv1 + iv2*nbv2 + iv3*nbv3;
                 if (kv_type == GGML_TYPE_F16) {
                     ggml_fp16_to_fp32_row((const ggml_fp16_t *)v_data, V32 + tk * DV, DV);
@@ -9075,6 +9159,14 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                     memset(KQ + tq * KV_TILE_SZ, 0, KV_TILE_SZ * sizeof(float));
                 }
             }
+#ifdef GGML_FA_AMX
+            if (use_amx) {
+                for (int i = 0; i < Q_TILE_SZ * KV_TILE_SZ; i += 32) {
+                    fa_amx::cvt32(KQ + i, amx_Pb + i, 1.0f);
+                }
+                fa_amx::pv(VKQ32, amx_Pb, amx_Vp, DV, ic);
+            } else
+#endif
             simd_gemm(VKQ32, KQ, V32, Q_TILE_SZ, KV_TILE_SZ, DV);
         }
 
@@ -9194,6 +9286,10 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     const ggml_tensor * q     = dst->src[0];
     const ggml_tensor * k     = dst->src[1];
     const ggml_tensor * v     = dst->src[2];
+
+#ifdef GGML_FA_AMX
+    fa_amx::new_op();
+#endif
 
     GGML_TENSOR_LOCALS(int64_t, neq, q,   ne)
     GGML_TENSOR_LOCALS(size_t,  nbq, q,   nb)
