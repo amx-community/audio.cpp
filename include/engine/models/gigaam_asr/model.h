@@ -75,11 +75,13 @@ std::unique_ptr<GigaAMWeights> load_gigaam_weights(
 struct GigaAMHeadTokens {
     std::vector<int32_t> ids;
     std::vector<int64_t> frames;
+    std::vector<float> probs;  // with timestamps (GigaAM-v4): softmax probability of each emitted token
 };
 
 struct GigaAMDecodedTokens {
     std::vector<int32_t> ids;
     std::vector<int64_t> frames;
+    std::vector<float> probs;  // with timestamps (GigaAM-v4): softmax probability of each emitted token
     std::vector<GigaAMHeadTokens> extra_heads;  // in the order of GigaAMWeights::extra_heads
     int64_t encoder_frames = 0;
     double encoder_ms = 0.0;
