@@ -272,9 +272,17 @@ void load_zapformer_config(GigaAMAssets & out, const io::json::Value & config) {
     const auto multiples = encoder_array(encoder, "feedforward_multiple", n);
     const auto kernels = encoder_array(encoder, "conv_params", n);
     z.embed_dim = dims[0];
+    const int64_t max_ds = n == 0 ? 1 : *std::max_element(ds.begin(), ds.end());
     for (size_t i = 0; i < n; ++i) {
         if (qdims[i] % 2 != 0 || (kernels[i] != 0 && kernels[i] % 2 == 0)) {
-            throw std::runtime_error("GigaAM Zapformer stack has an unsupported head or kernel width");
+            throw std::runtime_error("GigaAM Zapformer stack " + std::to_string(i) + " has an unsupported head or kernel "
+                "width (query_head_dim " + std::to_string(qdims[i]) + ", conv_params " + std::to_string(kernels[i]) + ")");
+        }
+        // The graph pads the sequence to a multiple of the largest downsampling and treats every frame of a
+        // downsampled stack as real; that holds only when each stack has downsampling 1 or the largest one.
+        if (ds[i] != 1 && ds[i] != max_ds) {
+            throw std::runtime_error("GigaAM Zapformer stack " + std::to_string(i) + " has downsampling_factor " +
+                std::to_string(ds[i]) + "; the port supports 1 and the largest factor (" + std::to_string(max_ds) + ") only");
         }
         if (qdims[i] != qdims[0]) {
             throw std::runtime_error("GigaAM Zapformer port expects one query_head_dim for all stacks (one RoPE table)");

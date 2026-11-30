@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -53,6 +54,24 @@ def normalize_zapformer_encoder(encoder):
     encoder.update(out)
 
 
+# Every tensor of a Zapformer checkpoint the runtime loads (rope_bank tables are rebuilt at load time instead):
+# GigaAM-v4 (rnnt and ctc revisions) and Multilingual-v2 with its language conditioning.
+ZAPFORMER_TENSOR = re.compile(
+    r"encoder\.encoder_embed\.(conv[123]|convnext\.(depthwise_conv|pointwise_conv[12])|out)\.(weight|bias)"
+    r"|encoder\.encoder\.encoders\.\d+\.(input_scale|residual_scales|proj\.weight)"
+    r"|encoder\.encoder\.encoders\.\d+\.layers\.\d+\.("
+    r"(feed_forward[12]\.(in|out)_proj|self_attn\.(qk_in_proj|vg_in_proj|out_proj)"
+    r"|conv_module\.(in_proj|out_proj|depthwise_conv))\.(weight|bias)"
+    r"|norm\.weight|self_attn\.in_norm\.weight|conv_module\.weighted_mean\.weights)"
+    r"|encoder\.encoder\.(encoders\.\d+\.)?rope_bank\.tables\.[A-Za-z0-9_]+\.(cos|sin)"
+    r"|encoder\.encoder\.out_norm\.(eps|scale)"
+    r"|encoder\.language_film\.projections\.\d+\.(weight|bias)|language_fusion\.kernel\.\d+\.(weight|bias)"
+    r"|language_embedding\.weight"
+    r"|heads\.(e2e|raw)\.(decoder\.(embed\.weight|lstm\.(weight|bias)_(ih|hh)_l0)"
+    r"|joint\.(enc|pred|joint_net\.\d+)\.(weight|bias)|decoder_layers\.0\.(weight|bias))"
+    r"|preprocessor\.featurizer\.\d+\.(mel_scale\.fb|spectrogram\.window)")
+
+
 def convert_zapformer(args, cfg):
     """Convert dual-head Zapformer snapshots: GigaAM-v4 (rnnt or ctc revision) and Multilingual-v2 (RNN-T).
 
@@ -72,6 +91,10 @@ def convert_zapformer(args, cfg):
     normalize_zapformer_encoder(cfg["encoder"])
 
     state = load_file(str(args.source / "model.safetensors"))
+    unknown = sorted(name for name in state if not ZAPFORMER_TENSOR.fullmatch(name.removeprefix("model.")))
+    if unknown:
+        # a part of the model the runtime does not implement would be ignored silently
+        raise ValueError(f"Zapformer checkpoint has {len(unknown)} tensors the runtime does not use: {unknown[:8]}")
     tensors = {}
     for name, value in state.items():
         name = name.removeprefix("model.")
