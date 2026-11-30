@@ -31,6 +31,7 @@ struct ZapformerConfig {
     int64_t language_dim = 0;
     int64_t film_every = 0;
     int64_t fusion_hidden = 0;
+    int64_t max_seq_len = 10000;  // rows of the checkpoint's RoPE tables
     int64_t max_downsampling() const;
     int64_t frontend_bins() const;  // mel bins after two stride-2 convolutions
 };
@@ -62,7 +63,14 @@ struct ZapformerWeights {
     std::vector<ZapformerStackWeights> stacks;
     float out_scale = 1.0f;
     float out_eps = 0.1f;
+    // RoPE as the checkpoint applies it: cos/sin of the angles rounded to F16 (its rope_bank tables are F16
+    // parameters), not angles computed in F32 by ggml_rope. Tables [max_seq_len, query_head_dim] and the pair swap.
+    core::TensorValue rope_cos, rope_sin, rope_swap;
 };
+
+// Rows of the RoPE tables built at load time: the checkpoint's max_seq_len.
+int64_t zapformer_rope_rows(const ZapformerConfig & config);
+std::vector<float> zapformer_rope_table(const ZapformerConfig & config, bool sine);
 
 struct ZapformerInputs {
     core::TensorValue features;   // [1, mel_bins, mel_frames]
