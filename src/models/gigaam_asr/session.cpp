@@ -1,4 +1,5 @@
 #include "engine/models/gigaam_asr/model.h"
+#include "engine/models/gigaam_asr/vad.h"
 
 #include "engine/framework/audio/chunking.h"
 #include "engine/framework/audio/conversion.h"
@@ -119,6 +120,15 @@ public:
         if (mode == audio::AudioChunkMode::Auto || mode == audio::AudioChunkMode::QuietEnergy) {
             chunks = audio::plan_quiet_energy_audio_chunks(
                 mono, {chunk_samples, std::min<int64_t>(80000, chunk_samples / 2), 1600});
+        } else if (mode == audio::AudioChunkMode::Vad && gigaam_vad() != nullptr) {
+            // GigaAM's own VAD (vad.safetensors converted with --vad): transcribe_longform's segmentation exactly.
+            GigaAMVadOptions vad_options;
+            vad_options.limit = seconds;
+            for (const auto & [begin, end] : gigaam_vad()->segments(mono, vad_options,
+                     static_cast<size_t>(options().backend.threads))) {
+                chunks.push_back({static_cast<int64_t>(std::nearbyint(begin * 16000)),
+                                  static_cast<int64_t>(std::nearbyint(end * 16000))});
+            }
         } else if (mode == audio::AudioChunkMode::Vad) {
             // GigaAM-v4 follows transcribe_longform: merge pauses up to 0.7 s, pad 0.2 s; v3 keeps 0.5 s / 0.25 s.
             const int rate = audio_input.sample_rate;
@@ -317,7 +327,7 @@ private:
             // Up to the next VAD window boundary, so an endpoint cuts the stream exactly where the VAD saw the pause.
             size_t count = mono.size() - offset;
             if (stream_endpoint_ms_ > 0) {
-                count = std::min(count, kVadWindow - stream_vad_pending_.size());
+                count = std::min(count, vad_hop() - stream_vad_pending_.size());
             }
             stream_samples_.insert(stream_samples_.end(), mono.begin() + static_cast<std::ptrdiff_t>(offset),
                 mono.begin() + static_cast<std::ptrdiff_t>(offset + count));
@@ -326,8 +336,8 @@ private:
             if (stream_endpoint_ms_ > 0) {
                 stream_vad_pending_.insert(stream_vad_pending_.end(), mono.begin() + static_cast<std::ptrdiff_t>(offset),
                     mono.begin() + static_cast<std::ptrdiff_t>(offset + count));
-                if (stream_vad_pending_.size() == kVadWindow) {
-                    endpoint = vad_window();
+                if (stream_vad_pending_.size() == vad_hop()) {
+                    endpoint = gigaam_vad() != nullptr ? gigaam_vad_window() : vad_window();
                 }
             }
             offset += count;
@@ -341,6 +351,57 @@ private:
                 publish_stream(false, {});
             }
         }
+    }
+
+    size_t vad_hop() const { return gigaam_vad_ ? kGigaAMVadHop : kVadWindow; }
+
+    // GigaAM's VAD is not a streaming model: every 160 ms it scores the last few seconds (zero-padded at the start of
+    // a stream), with transcribe_longform's hysteresis. Speech starts are reported; true when the frames after the
+    // last speech frame have stayed below the lower threshold for endpoint_silence_ms.
+    bool gigaam_vad_window() {
+        stream_gvad_history_.insert(stream_gvad_history_.end(), stream_vad_pending_.begin(), stream_vad_pending_.end());
+        stream_vad_pending_.clear();
+        stream_vad_samples_ += static_cast<int64_t>(kGigaAMVadHop);
+        const auto window = static_cast<size_t>(
+            (std::max<int64_t>(stream_endpoint_ms_, 2000) + 1200) * 16 / kGigaAMVadHop * kGigaAMVadHop);
+        if (stream_gvad_history_.size() > window) {
+            stream_gvad_history_.erase(stream_gvad_history_.begin(),
+                stream_gvad_history_.end() - static_cast<std::ptrdiff_t>(window));
+        }
+        std::vector<float> audio(window - stream_gvad_history_.size(), 0.0f);
+        audio.insert(audio.end(), stream_gvad_history_.begin(), stream_gvad_history_.end());
+        const auto probs = gigaam_vad()->speech_probabilities(audio, 1);
+        const GigaAMVadOptions o;
+        int64_t last_speech = -1;
+        for (size_t i = 0; i < probs.size(); ++i) {
+            if (probs[i] >= o.threshold) last_speech = static_cast<int64_t>(i);
+        }
+        const double step_ms = 1000.0 * gigaam_vad()->step_sec();
+        if (last_speech >= 0 && !stream_gvad_speech_) {
+            stream_gvad_speech_ = true;
+            runtime::AsrStreamMetadata metadata;
+            runtime::VoiceActivityEvent start;
+            start.kind = runtime::VoiceActivityEvent::Kind::SpeechStart;
+            const auto frames_back = static_cast<int64_t>(probs.size()) - last_speech;
+            start.sample = to_input_samples(std::max<int64_t>(stream_segment_start_,
+                stream_vad_samples_ - static_cast<int64_t>(frames_back * step_ms * 16)));
+            start.probability = probs[static_cast<size_t>(last_speech)];
+            metadata.voice_activity.push_back(start);
+            publish_metadata(std::move(metadata));
+        }
+        if (!stream_gvad_speech_) {
+            return false;
+        }
+        int64_t silent = 0;
+        for (size_t i = probs.size(); i-- > 0 && probs[i] < o.neg_threshold && static_cast<int64_t>(i) > last_speech;) {
+            ++silent;
+        }
+        if (static_cast<double>(silent) * step_ms < static_cast<double>(stream_endpoint_ms_)) {
+            return false;
+        }
+        stream_gvad_speech_ = false;
+        stream_gvad_history_.clear();
+        return true;
     }
 
     // One 32 ms window through the streaming VAD; true at the end of speech.
@@ -426,6 +487,11 @@ private:
         const auto path = runtime::find_option(options().options, {"gigaam_asr.vad_model_path", "vad_model_path"});
         if (!path || path->empty()) {
             throw std::runtime_error("GigaAM endpoint_silence_ms requires gigaam_asr.vad_model_path (a streaming VAD)");
+        }
+        if (gigaam_vad() != nullptr) {  // GigaAM's own VAD, run on a sliding window (gigaam_vad_window)
+            stream_gvad_history_.clear();
+            stream_gvad_speech_ = false;
+            return;
         }
         if (!stream_vad_) {
             runtime::ModelLoadRequest load;
@@ -721,9 +787,24 @@ private:
         return out;
     }
 
-    static constexpr size_t kVadWindow = 512;  // 32 ms at 16 kHz, the Silero streaming window
+    static constexpr size_t kVadWindow = 512;
+    static constexpr size_t kGigaAMVadHop = 2560;  // 160 ms  // 32 ms at 16 kHz, the Silero streaming window
 
 private:
+    // gigaam_asr.vad_model_path as GigaAM's own VAD, or nullptr for another VAD family (Silero and others).
+    GigaAMVad * gigaam_vad() {
+        if (!gigaam_vad_checked_) {
+            gigaam_vad_checked_ = true;
+            const auto path = runtime::find_option(options().options, {"gigaam_asr.vad_model_path", "vad_model_path"});
+            if (path && !path->empty()) {
+                if (auto vad_assets = try_load_gigaam_vad_assets(std::filesystem::path(*path))) {
+                    gigaam_vad_ = std::make_unique<GigaAMVad>(std::move(vad_assets), execution_context());
+                }
+            }
+        }
+        return gigaam_vad_.get();
+    }
+
     runtime::IOfflineVoiceTaskSession & vad_session() {
         if (!vad_session_) {
             const auto path = runtime::find_option(options().options, {"gigaam_asr.vad_model_path", "vad_model_path"});
@@ -783,6 +864,10 @@ private:
     runtime::IStreamingVoiceTaskSession * stream_vad_ = nullptr;
     std::unique_ptr<GigaAMWeights> weights_;
     std::unique_ptr<GigaAMRuntime> runtime_;
+    std::unique_ptr<GigaAMVad> gigaam_vad_;
+    std::vector<float> stream_gvad_history_;
+    bool stream_gvad_speech_ = false;
+    bool gigaam_vad_checked_ = false;
     std::unique_ptr<runtime::ILoadedVoiceModel> vad_model_;
     std::unique_ptr<runtime::IOfflineVoiceTaskSession> vad_session_;
 };

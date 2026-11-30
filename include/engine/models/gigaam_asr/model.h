@@ -15,6 +15,10 @@ namespace engine::models::gigaam_asr {
 
 struct GigaAMAssets {
     assets::ResourceBundle resources;
+    // GigaAM's long-form VAD (vad.safetensors): the v3 Conformer with a one-class head, speech logits every 40 ms,
+    // run on independent windows of vad_window_sec.
+    bool vad = false;
+    double vad_window_sec = 10.0;
     std::shared_ptr<const assets::TensorSource> source;
     ConformerConfig encoder;
     int64_t layers = 0;
@@ -94,6 +98,8 @@ public:
     GigaAMRuntime(const GigaAMAssets & assets, const GigaAMWeights & weights, core::ExecutionContext & execution);
     ~GigaAMRuntime();
     GigaAMDecodedTokens transcribe(const audio::AudioTensor & features, bool timestamps = false);
+    // VAD checkpoints: speech logits, one per subsampled frame of `features`.
+    std::vector<float> speech_logits(const audio::AudioTensor & features);
     // GigaAM-v4 streaming: stream_begin resets the encoder caches and the decoder; each stream_chunk takes up to
     // 4 * config.chunk time-major mel frames (fewer only at the end) and returns the new tokens, with frames counted
     // from the start of the stream.
