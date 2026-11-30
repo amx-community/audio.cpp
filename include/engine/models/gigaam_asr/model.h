@@ -19,6 +19,7 @@ struct GigaAMHead {
     int64_t joint_hidden = 0;
     int64_t max_symbols_per_step = 10;
     std::vector<tokenizers::SentencePiecePiece> pieces;
+    std::vector<std::string> characters;  // CTC heads of the GigaAM-v4 ctc revision: character vocabulary
 };
 
 struct GigaAMAssets {
@@ -52,6 +53,7 @@ struct GigaAMAssets {
 // Head-specific RNN-T tensors of a further GigaAM-v4 head decoded from the same encoder output.
 struct GigaAMHeadWeights {
     size_t head = 0;
+    modules::LinearWeights ctc;  // CTC heads
     modules::LinearWeights joint_encoder, joint_predictor, joint_output;
     modules::LSTMCellWeights predictor;
     core::TensorValue embedding;
