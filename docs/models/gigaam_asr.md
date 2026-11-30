@@ -197,6 +197,7 @@ JSON request above to select timestamp or chunking options.
 | `language` | `auto` | Multilingual-v2 language hint. Accepts a language code, `auto`, or a mix such as `ru-en`. |
 | `return_timestamps` | `false` | Include word start/end times; enabled automatically by CLI `--words-out`. |
 | `audio_chunk_mode` | `auto` | `auto` and `quiet_energy` split near quiet points; `fixed` uses equal-duration chunks; `vad` uses the selected VAD; `none` processes the whole recording at once. |
+| `timestamp_unit` | `word` | With `return_timestamps`: `word`, or `token` for one entry per decoder token at its emission frame (40 ms; a leading space marks a SentencePiece word start). |
 | `endpoint_silence_ms` | `0` | Streaming only: end the segment after this much silence, detected by the streaming VAD in `gigaam_asr.vad_model_path`; `0` disables. |
 | `audio_chunk_duration_sec` | `30` (v4), `25` | Maximum chunk duration: 0.02 to 30 seconds for GigaAM-v4 (its long-form limit), to 25 for v3 and Multilingual. Ignored by `none`; disabling chunking increases memory use on long recordings. |
 
