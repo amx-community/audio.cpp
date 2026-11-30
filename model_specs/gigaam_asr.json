@@ -66,6 +66,15 @@
         "default": 2
       },
       {
+        "name": "beam_size",
+        "type": "int",
+        "description": "Fork-only, not in the reference (which decodes greedily): beam search with this many hypotheses over the RNN-T heads of offline and chunked offline decoding; 1 = greedy. Streaming stays greedy.",
+        "required": false,
+        "min": 1,
+        "max": 16,
+        "default": 1
+      },
+      {
         "name": "timestamp_unit",
         "type": "enum",
         "description": "With return_timestamps: word timestamps (default) or one entry per decoder token at its emission frame (40 ms; for SentencePiece heads a leading space marks a word start).",

@@ -12,6 +12,7 @@
 #include <ggml-alloc.h>
 
 #include <algorithm>
+#include <functional>
 #include <cmath>
 #include <cstdlib>
 #include <numeric>
@@ -98,8 +99,19 @@ struct GigaAMRuntime::Impl {
         TensorValue joint_frame, joint_prediction, next_label, logits;
         std::shared_ptr<const HotwordAutomaton> hotwords;
         int32_t hotword_state = 0;
+        // Beam search: the same predictor and joint over `beam_rows` hypotheses at once.
+        const GigaAMHeadWeights * weights = nullptr;
+        int64_t beam_rows = 0;
+        std::unique_ptr<Graph> beam_predictor, beam_joint;
+        TensorValue b_label, b_has_label, b_hidden, b_cell, b_next_hidden, b_next_cell, b_prediction;
+        TensorValue b_frame, b_joint_prediction, b_logits;
     };
+    std::vector<GigaAMHeadWeights> decoder_weights;
     std::vector<Decoder> head_decoders;
+    int beam_size = 1;
+    bool beam_collect = false;
+    std::vector<std::vector<float>> beam_frames;  // per head: projected frames collected for stream_finish
+    int64_t beam_steps = 0;
 
     Impl(const GigaAMAssets & assets, const GigaAMWeights & weights, core::ExecutionContext & execution)
         : assets(assets), weights(weights), execution(execution) {
@@ -268,9 +280,11 @@ struct GigaAMRuntime::Impl {
         primary.predictor = weights.predictor;
         primary.embedding = weights.embedding;
         head_decoders.resize(1 + weights.extra_heads.size());
-        build_decoder_graphs(head_decoders[0], primary);
-        for (size_t i = 0; i < weights.extra_heads.size(); ++i) {
-            build_decoder_graphs(head_decoders[i + 1], weights.extra_heads[i]);
+        decoder_weights.push_back(primary);
+        for (const auto & head : weights.extra_heads) decoder_weights.push_back(head);
+        for (size_t i = 0; i < head_decoders.size(); ++i) {
+            build_decoder_graphs(head_decoders[i], decoder_weights[i]);
+            head_decoders[i].weights = &decoder_weights[i];
         }
         core::set_backend_threads(execution.backend(), session_threads);
     }
@@ -316,6 +330,55 @@ struct GigaAMRuntime::Impl {
         ggml_set_output(d.logits.tensor);  // read back for token confidences
         d.joint->output(d.next_label);
         d.joint->allocate();
+    }
+
+    void build_beam_graphs(Decoder & d, int64_t rows) {
+        if (d.beam_rows == rows) {
+            return;
+        }
+        const int session_threads = std::max(1, execution.config().threads);
+        core::set_backend_threads(execution.backend(), decoder_threads());
+        const auto & w = *d.weights;
+        const auto hidden_size = assets.predictor_hidden;
+        d.beam_predictor = std::make_unique<Graph>(execution, 512, "gigaam_asr.beam_predictor");
+        auto ctx = d.beam_predictor->build_context();
+        d.b_label = core::make_tensor(ctx, GGML_TYPE_I32, TensorShape::from_dims({rows}));
+        d.b_has_label = core::make_tensor(ctx, GGML_TYPE_F32, TensorShape::from_dims({rows, 1}));
+        d.b_hidden = core::make_tensor(ctx, GGML_TYPE_F32, TensorShape::from_dims({rows, hidden_size}));
+        d.b_cell = core::make_tensor(ctx, GGML_TYPE_F32, d.b_hidden.shape);
+        for (auto t : {d.b_label, d.b_has_label, d.b_hidden, d.b_cell}) {
+            ggml_set_input(t.tensor);
+        }
+        ggml_set_output(d.b_has_label.tensor);
+        auto x = modules::EmbeddingModule({assets.classes, hidden_size}).build(ctx, d.b_label, w.embedding);
+        x = modules::MulModule().build(ctx, x, modules::RepeatModule({x.shape}).build(ctx, d.b_has_label));
+        const auto state = modules::LSTMCellModule({hidden_size, hidden_size}).build(ctx, x, d.b_hidden, d.b_cell, w.predictor);
+        d.b_next_hidden = state.hidden;
+        d.b_next_cell = state.cell;
+        d.b_prediction = modules::LinearModule({hidden_size, assets.joint_hidden, true})
+            .build(ctx, state.hidden, w.joint_predictor);
+        d.beam_predictor->output(d.b_prediction);
+        d.beam_predictor->output(d.b_next_hidden);
+        d.beam_predictor->output(d.b_next_cell);
+        d.beam_predictor->allocate();
+        const std::vector<float> ones(static_cast<size_t>(rows), 1.0f);
+        core::write_tensor_f32(d.b_has_label, ones);
+
+        d.beam_joint = std::make_unique<Graph>(execution, 128, "gigaam_asr.beam_joint");
+        ctx = d.beam_joint->build_context();
+        d.b_frame = core::make_tensor(ctx, GGML_TYPE_F32, TensorShape::from_dims({rows, assets.joint_hidden}));
+        d.b_joint_prediction = core::make_tensor(ctx, GGML_TYPE_F32, d.b_frame.shape);
+        ggml_set_input(d.b_frame.tensor);
+        ggml_set_input(d.b_joint_prediction.tensor);
+        ggml_set_output(d.b_frame.tensor);
+        ggml_set_output(d.b_joint_prediction.tensor);
+        x = modules::AddModule().build(ctx, d.b_frame, d.b_joint_prediction);
+        x = modules::ReluModule().build(ctx, x);
+        d.b_logits = modules::LinearModule({assets.joint_hidden, assets.classes, true}).build(ctx, x, w.joint_output);
+        d.beam_joint->output(d.b_logits);
+        d.beam_joint->allocate();
+        d.beam_rows = rows;
+        core::set_backend_threads(execution.backend(), session_threads);
     }
 
     // RNN-T greedy decoding state: the predictor output for the last emitted label (blank at the start).
@@ -376,6 +439,169 @@ struct GigaAMRuntime::Impl {
         }
     }
 
+    // Fork-only beam search (the reference decodes greedily): per frame up to 3 symbol expansions; each hypothesis keeps
+    // its own predictor state; blank ends the hypothesis for this frame; identical token sequences are merged
+    // (log-sum-exp; timestamps follow the likelier alignment); the `beam_size` best survive each step. Hotword
+    // bonuses are added to the scores of expansions.
+    struct BeamHyp {
+        std::vector<int32_t> ids;
+        std::vector<int64_t> frames;
+        std::vector<float> probs;
+        double score = 0.0;
+        std::vector<float> hidden, cell, prediction;
+        int32_t hotword_state = 0;
+    };
+
+    static void merge_hyp(std::vector<BeamHyp> & into, BeamHyp && hyp) {
+        for (auto & other : into) {
+            if (other.ids == hyp.ids) {
+                if (hyp.score > other.score) {  // timestamps and confidences follow the most likely alignment
+                    other.frames = std::move(hyp.frames);
+                    other.probs = std::move(hyp.probs);
+                }
+                const double hi = std::max(other.score, hyp.score), lo = std::min(other.score, hyp.score);
+                other.score = hi + std::log1p(std::exp(lo - hi));
+                return;
+            }
+        }
+        into.push_back(std::move(hyp));
+    }
+
+    void decode_frames_beam(Decoder & d, const float * projected, int64_t steps, int64_t frame_offset, bool timestamps,
+        std::vector<int32_t> & ids, std::vector<int64_t> & frames, std::vector<float> & probs) {
+        const auto beam = static_cast<size_t>(beam_size);
+        const int64_t classes = assets.classes;
+        const int32_t blank = static_cast<int32_t>(classes - 1);
+        const int64_t max_symbols = std::min<int64_t>(3, assets.max_symbols_per_step);
+        const bool boosted = d.hotwords && !d.hotwords->empty();
+        BeamHyp start;
+        start.hidden = core::read_tensor_f32(d.hidden.tensor);
+        start.cell = core::read_tensor_f32(d.cell.tensor);
+        start.prediction = core::read_tensor_f32(d.joint_prediction.tensor);
+        start.hotword_state = d.hotword_state;
+        std::vector<BeamHyp> hyps;
+        hyps.push_back(std::move(start));
+        std::vector<float> logits(static_cast<size_t>(classes));
+        std::vector<double> logp(static_cast<size_t>(classes));
+        std::vector<int32_t> order(static_cast<size_t>(classes - 1));
+        struct Candidate {
+            double score;
+            size_t hyp;
+            int32_t token;
+            float prob;
+        };
+        build_beam_graphs(d, static_cast<int64_t>(beam));
+        const auto joint = static_cast<size_t>(assets.joint_hidden);
+        const auto hidden = static_cast<size_t>(assets.predictor_hidden);
+        std::vector<float> frame_rows(beam * joint), prediction_rows(beam * joint, 0.0f), all_logits(beam * logits.size());
+        std::vector<float> hidden_rows(beam * hidden, 0.0f), cell_rows(beam * hidden, 0.0f);
+        std::vector<int32_t> label_rows(beam, blank);
+        for (int64_t t = 0; t < steps; ++t) {
+            for (size_t r = 0; r < beam; ++r) {
+                std::copy_n(projected + t * assets.joint_hidden, joint, frame_rows.begin() + static_cast<std::ptrdiff_t>(r * joint));
+            }
+            core::write_tensor_f32(d.b_frame, frame_rows);
+            std::vector<BeamHyp> active = std::move(hyps), ended;
+            for (int64_t symbol = 0; symbol < max_symbols && !active.empty(); ++symbol) {
+                std::vector<Candidate> candidates;
+                for (size_t i = 0; i < active.size(); ++i) {
+                    std::copy(active[i].prediction.begin(), active[i].prediction.end(),
+                        prediction_rows.begin() + static_cast<std::ptrdiff_t>(i * joint));
+                }
+                core::write_tensor_f32(d.b_joint_prediction, prediction_rows);
+                d.beam_joint->compute();
+                ggml_backend_tensor_get(d.b_logits.tensor, all_logits.data(), 0, all_logits.size() * sizeof(float));
+                for (size_t i = 0; i < active.size(); ++i) {
+                    std::copy_n(all_logits.begin() + static_cast<std::ptrdiff_t>(i * logits.size()), logits.size(), logits.begin());
+                    const float top = *std::max_element(logits.begin(), logits.end());
+                    double sum = 0.0;
+                    for (const float v : logits) sum += std::exp(static_cast<double>(v - top));
+                    const double norm = static_cast<double>(top) + std::log(sum);
+                    for (int64_t c = 0; c < classes; ++c) logp[static_cast<size_t>(c)] = logits[static_cast<size_t>(c)] - norm;
+                    BeamHyp stay = active[i];
+                    stay.score += logp[static_cast<size_t>(blank)];
+                    merge_hyp(ended, std::move(stay));
+                    std::iota(order.begin(), order.end(), 0);
+                    const auto take = std::min(beam, order.size());
+                    const auto key = [&](int32_t c) {
+                        return logp[static_cast<size_t>(c)] +
+                               (boosted ? d.hotwords->bonus(active[i].hotword_state, c) : 0.0f);
+                    };
+                    std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(take), order.end(),
+                        [&](int32_t a, int32_t b) { return key(a) > key(b); });
+                    for (size_t k = 0; k < take; ++k) {
+                        const int32_t c = order[k];
+                        candidates.push_back({active[i].score + key(c), i, c,
+                            static_cast<float>(std::exp(logp[static_cast<size_t>(c)]))});
+                    }
+                }
+                std::sort(candidates.begin(), candidates.end(),
+                    [](const Candidate & a, const Candidate & b) { return a.score > b.score; });
+                if (candidates.size() > beam) candidates.resize(beam);
+                if (ended.size() >= beam) {
+                    std::vector<double> scores;
+                    for (const auto & h : ended) scores.push_back(h.score);
+                    std::nth_element(scores.begin(), scores.begin() + static_cast<std::ptrdiff_t>(beam - 1), scores.end(),
+                        std::greater<double>());
+                    const double floor = scores[beam - 1];
+                    candidates.erase(std::remove_if(candidates.begin(), candidates.end(),
+                        [&](const Candidate & c) { return c.score <= floor; }), candidates.end());
+                }
+                std::vector<BeamHyp> next;
+                if (candidates.empty()) {
+                    active.clear();
+                    break;
+                }
+                for (size_t r = 0; r < candidates.size(); ++r) {
+                    const auto & h = active[candidates[r].hyp];
+                    label_rows[r] = candidates[r].token;
+                    std::copy(h.hidden.begin(), h.hidden.end(), hidden_rows.begin() + static_cast<std::ptrdiff_t>(r * hidden));
+                    std::copy(h.cell.begin(), h.cell.end(), cell_rows.begin() + static_cast<std::ptrdiff_t>(r * hidden));
+                }
+                core::write_tensor_i32(d.b_label, label_rows.data(), label_rows.size());
+                core::write_tensor_f32(d.b_hidden, hidden_rows);
+                core::write_tensor_f32(d.b_cell, cell_rows);
+                d.beam_predictor->compute();
+                const auto next_hidden = core::read_tensor_f32(d.b_next_hidden.tensor);
+                const auto next_cell = core::read_tensor_f32(d.b_next_cell.tensor);
+                const auto next_prediction = core::read_tensor_f32(d.b_prediction.tensor);
+                for (size_t r = 0; r < candidates.size(); ++r) {
+                    const auto & c = candidates[r];
+                    BeamHyp h = active[c.hyp];
+                    const auto at = [&](const std::vector<float> & v, size_t width) {
+                        return std::vector<float>(v.begin() + static_cast<std::ptrdiff_t>(r * width),
+                            v.begin() + static_cast<std::ptrdiff_t>((r + 1) * width));
+                    };
+                    h.hidden = at(next_hidden, hidden);
+                    h.cell = at(next_cell, hidden);
+                    h.prediction = at(next_prediction, joint);
+                    h.ids.push_back(c.token);
+                    if (timestamps) {
+                        h.frames.push_back(frame_offset + t);
+                        if (assets.zapformer) h.probs.push_back(c.prob);
+                    }
+                    if (boosted) h.hotword_state = d.hotwords->step(h.hotword_state, c.token);
+                    h.score = c.score;
+                    merge_hyp(next, std::move(h));
+                }
+                active = std::move(next);
+            }
+            std::sort(ended.begin(), ended.end(), [](const BeamHyp & a, const BeamHyp & b) { return a.score > b.score; });
+            if (ended.size() > beam) ended.resize(beam);
+            hyps = std::move(ended);
+        }
+        const auto & best = *std::max_element(hyps.begin(), hyps.end(),
+            [](const BeamHyp & a, const BeamHyp & b) { return a.score < b.score; });
+        ids.insert(ids.end(), best.ids.begin(), best.ids.end());
+        frames.insert(frames.end(), best.frames.begin(), best.frames.end());
+        probs.insert(probs.end(), best.probs.begin(), best.probs.end());
+        // The decoder continues from the best hypothesis.
+        core::write_tensor_f32(d.hidden, best.hidden);
+        core::write_tensor_f32(d.cell, best.cell);
+        core::write_tensor_f32(d.joint_prediction, best.prediction);
+        d.hotword_state = best.hotword_state;
+    }
+
     void reset_decoders() {
         for (auto & d : head_decoders) reset_decoder(d);
         ctc_previous.assign(1 + weights.extra_heads.size(), -1);
@@ -405,15 +631,52 @@ struct GigaAMRuntime::Impl {
             }
             return;
         }
-        const auto projected = core::read_tensor_f32(primary.tensor);
-        decode_frames(head_decoders[0], projected.data(), steps, frame_offset, timestamps, result.ids, result.frames,
-            result.probs);
         result.extra_heads.resize(extra.size());
+        if (beam_size > 1 && beam_collect) {
+            beam_frames.resize(1 + extra.size());
+            const auto keep = [&](const TensorValue & value, size_t head) {
+                const auto values = core::read_tensor_f32(value.tensor);
+                beam_frames[head].insert(beam_frames[head].end(), values.begin(),
+                    values.begin() + steps * assets.joint_hidden);
+            };
+            keep(primary, 0);
+            for (size_t i = 0; i < extra.size(); ++i) keep(extra[i], i + 1);
+            beam_steps += steps;
+            return;
+        }
+        const auto decode = [&](Decoder & d, const float * values, std::vector<int32_t> & ids,
+                                std::vector<int64_t> & frames, std::vector<float> & probs) {
+            if (beam_size > 1) {
+                decode_frames_beam(d, values, steps, frame_offset, timestamps, ids, frames, probs);
+            } else {
+                decode_frames(d, values, steps, frame_offset, timestamps, ids, frames, probs);
+            }
+        };
+        const auto projected = core::read_tensor_f32(primary.tensor);
+        decode(head_decoders[0], projected.data(), result.ids, result.frames, result.probs);
         for (size_t i = 0; i < extra.size(); ++i) {
             const auto values = core::read_tensor_f32(extra[i].tensor);
-            decode_frames(head_decoders[i + 1], values.data(), steps, frame_offset, timestamps,
-                result.extra_heads[i].ids, result.extra_heads[i].frames, result.extra_heads[i].probs);
+            decode(head_decoders[i + 1], values.data(), result.extra_heads[i].ids, result.extra_heads[i].frames,
+                result.extra_heads[i].probs);
         }
+    }
+
+    GigaAMDecodedTokens finish_collected(bool timestamps) {
+        GigaAMDecodedTokens result;
+        if (beam_frames.empty()) {
+            return result;
+        }
+        result.extra_heads.resize(beam_frames.size() - 1);
+        decode_frames_beam(head_decoders[0], beam_frames[0].data(), beam_steps, 0, timestamps, result.ids,
+            result.frames, result.probs);
+        for (size_t head = 1; head < beam_frames.size(); ++head) {
+            auto & out = result.extra_heads[head - 1];
+            decode_frames_beam(head_decoders[head], beam_frames[head].data(), beam_steps, 0, timestamps, out.ids,
+                out.frames, out.probs);
+        }
+        beam_frames.clear();
+        beam_steps = 0;
+        return result;
     }
 
     // Streaming (GigaAM-v4): one graph per chunk size; its caches carry the stream between computes.
@@ -544,6 +807,23 @@ std::vector<float> GigaAMRuntime::speech_logits(const audio::AudioTensor & featu
 
 void GigaAMRuntime::set_hotwords(std::shared_ptr<const HotwordAutomaton> hotwords) {
     if (!impl_->head_decoders.empty()) impl_->head_decoders[0].hotwords = std::move(hotwords);
+}
+
+void GigaAMRuntime::set_beam_size(int beam) {
+    if (beam < 1) {
+        throw std::runtime_error("GigaAM beam_size must be at least 1");
+    }
+    impl_->beam_size = impl_->assets.rnnt ? beam : 1;
+}
+
+void GigaAMRuntime::set_beam_collect(bool collect) {
+    impl_->beam_collect = collect;
+    impl_->beam_frames.clear();
+    impl_->beam_steps = 0;
+}
+
+GigaAMDecodedTokens GigaAMRuntime::stream_finish(bool timestamps) {
+    return impl_->finish_collected(timestamps);
 }
 
 void GigaAMRuntime::stream_begin(const ZapformerStreamConfig & config) {
