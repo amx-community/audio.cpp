@@ -8,6 +8,7 @@
 #include "engine/community_models/gigaedge_tts/sdk/utf8.h"
 #include "engine/community_models/gigaedge_tts/text_models.h"
 #include "engine/framework/debug/profiler.h"
+#include "engine/framework/debug/trace.h"
 #include "engine/framework/runtime/errors.h"
 #include "engine/framework/runtime/options.h"
 #include "engine/framework/runtime/session_base.h"
@@ -132,6 +133,11 @@ private:
             frontend_speed_ = speed;
             frontend_pause_ = sentence_pause_ms;
             debug::trace_log_scalar("gigaedge_tts.share_alike_dictionaries", frontend_->has_share_alike_dictionaries());
+            if (debug::trace_log_enabled()) {
+                frontend_->set_homograph_log([](const std::string & line) {
+                    debug::trace_log_scalar("gigaedge_tts.homograph", line);
+                });
+            }
         }
         return *frontend_;
     }
@@ -181,6 +187,10 @@ private:
         for (const auto & sentence : sentences) {
             auto at = std::chrono::steady_clock::now();
             const auto prepared = front.prepare(sentence.text);
+            if (debug::trace_log_enabled()) {
+                debug::trace_log_scalar("gigaedge_tts.normalized", sentence.text);
+                debug::trace_log_scalar("gigaedge_tts.stressed", prepared.stressed);
+            }
             auto symbols = vits::EncodeText(prepared.sentence.marked, voice, kMaxSymbols);
             bool letters = false;
             for (size_t i = voice.blank_intersperse ? 1 : 0; i < symbols.size(); i += voice.blank_intersperse ? 2 : 1) {
@@ -205,6 +215,9 @@ private:
                 : front.add_pauses(prepared.sentence, tokens, acoustic_->pause_logits(bert, T));
             bert_ms += lap(at);
             symbols = vits::EncodeText(paused.marked, voice, kMaxSymbols);
+            if (debug::trace_log_enabled()) {
+                debug::trace_log_scalar("gigaedge_tts.marked", paused.marked);
+            }
             std::vector<int32_t> symbol_ids(symbols.begin(), symbols.end());
             const auto text = acoustic_->text_qf0(symbol_ids, bert, T, options.speaker);
             const auto labels64 = vits::MakeProsodyLabels(paused, tokens, text.qf0.data(),

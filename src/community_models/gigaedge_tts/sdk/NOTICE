@@ -3,7 +3,8 @@ include/engine/community_models/gigaedge_tts/sdk) are the text stage of the "vit
 (https://github.com/salute-developers/giga-edge-sdk, commit 2b6ffad3c4f07be7a1447f267c1e12009698c6eb,
 giga_edge/modules/tts/.../backends/vits), used under its MIT license below. Changes: include paths and namespaces,
 an #include <algorithm> in latin.cpp, JSON through engine::io::json, the text models opened through the package
-reader (ggml graphs instead of ONNX Runtime sessions), and shim.h/shim.cpp, which are new.
+reader (ggml graphs instead of ONNX Runtime sessions), an observer of the homograph decisions in the Stresser
+(SetHomographLog, for diagnostics), and shim.h/shim.cpp, which are new.
 
 MIT License
 

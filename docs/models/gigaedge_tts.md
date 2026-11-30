@@ -74,6 +74,21 @@ pauses between sentences.
 
 The output is 24 kHz mono.
 
+### Stress marks and the text the model reads
+
+A `+` right before a vowel in the input sets the stress of that word and wins over the dictionaries and the models
+(as in RUAccent and Silero): `Я открыл гитх+аб.` and `Я открыл г+итхаб.` read with the stress where the `+` is.
+`ё` written in the text is kept. A Latin word is read by `english.dict` (letter and stress rules learned from CMUdict):
+write it in Cyrillic with a `+` to change its reading.
+
+With `--log`, the session prints what the text stage made of every sentence: `gigaedge_tts.normalized` (numbers and
+abbreviations read out), `gigaedge_tts.stressed` (`+` before the stressed vowels), `gigaedge_tts.marked` (the input of
+the acoustic model: upper-case stressed vowels, `^` pauses), and `gigaedge_tts.homograph` for every word the homograph
+models were asked of, with their answers, probabilities and the reading taken.
+
+The default tempo is that of the voice: `length_scale` 1.0 in its `voice.json` and `speed` 1.0, as in the SDK; the
+durations equal the SDK's (see Validation). Use `speed` (e.g. 1.1) for faster speech.
+
 ## Validation
 
 Reference: the SDK at commit `2b6ffad3`, its ONNX Runtime built from source, driven through `VitsTtsInterpreter`, and

@@ -135,6 +135,10 @@ const vits::QuestionRules * GigaEdgeFrontend::question_rules() const {
     return state_->question_rules ? &*state_->question_rules : nullptr;
 }
 
+void GigaEdgeFrontend::set_homograph_log(std::function<void(const std::string &)> log) const {
+    state_->stresser->SetHomographLog(std::move(log));
+}
+
 bool GigaEdgeFrontend::has_share_alike_dictionaries() const {
     return state_->share_alike;
 }

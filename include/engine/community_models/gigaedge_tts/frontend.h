@@ -48,6 +48,9 @@ public:
     const sdk::vits::QuestionRules * question_rules() const;
     bool has_share_alike_dictionaries() const;
 
+    // One line per homograph the models were asked of: their answers, probabilities and the reading taken.
+    void set_homograph_log(std::function<void(const std::string &)> log) const;
+
     // '^' after a word whose last BERT token the pause model gives a pause (as AcousticModel::AddPauses).
     sdk::vits::PreparedSentence add_pauses(const sdk::vits::PreparedSentence & sentence,
                                            const std::vector<sdk::vits::WordPieceToken> & tokens,

@@ -674,6 +674,21 @@ void Stresser::ReadHomographs(std::vector<StressItem>& items, const std::vector<
       small = choice.probability >= homograph_confidence_ ? std::string_view(readings[choice.reading]) : small;
     }
     std::string_view chosen = big != nullptr ? big->reading : small;
+    std::string log_line;
+    if (homograph_log_) {
+      log_line = std::string(part.text) + ":";
+      if (const auto* answer = homograph_classifier_ ? classified(part) : nullptr) {
+        log_line += " marked-word model " + std::string(answer->reading) + " p=" + std::to_string(answer->probability);
+      }
+      if (!readings.empty()) {
+        const auto choice = homograph_model_->Choose(sentence, static_cast<size_t>(std::count_if(
+          items.data(), parts[i], [](const StressItem& item) { return item.text != " "; })), readings);
+        log_line += " pairs model " + readings[choice.reading] + " p=" + std::to_string(choice.probability);
+      }
+      if (prior != priors_.end()) {
+        log_line += " prevailing " + prior->second.reading;
+      }
+    }
     // The other reading of a word with a prevailing one needs the sure model or the agreement of the small one,
     // whose readings have no 'ё'.
     const bool is_other = big != nullptr && prior != priors_.end() && big->reading != prior->second.reading;
@@ -686,6 +701,10 @@ void Stresser::ReadHomographs(std::vector<StressItem>& items, const std::vector<
       set_by_table(part, *rule);
     } else if (prior != priors_.end()) {
       set(part, prior->second.reading, StressSource::HOMOGRAPH_DEFAULT);
+    }
+    if (homograph_log_ && log_line.find(" model ") != std::string::npos) {
+      homograph_log_(log_line + " -> " + (part.stressed.empty() ? std::string(part.text) : part.stressed) +
+                     (chosen.empty() ? " (default)" : " (model)"));
     }
   }
 }

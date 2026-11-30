@@ -10,6 +10,7 @@
 #include "engine/community_models/gigaedge_tts/sdk/text/stress_model.h"
 
 #include <cstddef>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -148,6 +149,12 @@ public:
   // asked. Reads the dictionaries only: may be called from any thread while the object lives, during Stress too.
   bool KnowsWord(std::string_view word) const;
 
+  // An observer of the homograph decisions: one line per word the models were asked of (the answers with their
+  // probabilities and the reading taken). For diagnostics; none by default.
+  void SetHomographLog(std::function<void(const std::string&)> log) {
+    homograph_log_ = std::move(log);
+  }
+
 private:
   using Words = std::set<std::string, std::less<>>;
   using WordMap = std::map<std::string, std::string, std::less<>>;
@@ -181,6 +188,7 @@ private:
     double confidence;   // of the model for the other reading; 0: any
   };
   std::map<std::string, Prior, std::less<>> priors_;
+  std::function<void(const std::string&)> homograph_log_;
 };
 
 } // namespace engine::models::gigaedge_tts::sdk::vits

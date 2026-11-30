@@ -104,6 +104,8 @@ int main(int argc, char ** argv) {
         }
     }
     const auto & voice = frontend.voice();
+    std::vector<std::string> homographs;
+    frontend.set_homograph_log([&homographs](const std::string & line) { homographs.push_back(line); });
     std::ifstream in(argv[2]);
     std::ofstream out(argv[3]);
     std::string line;
@@ -111,6 +113,7 @@ int main(int argc, char ** argv) {
         if (line.empty()) {
             continue;
         }
+        homographs.clear();
         out << "{\"text\":" << q(line) << ",\"sentences\":[";
         const auto sentences = frontend.normalize(line);
         for (size_t k = 0; k < sentences.size(); ++k) {
@@ -144,6 +147,10 @@ int main(int argc, char ** argv) {
                                                         voice, frontend.question_rules());
             out << ",\"paused_marked\":" << q(paused.marked) << ",\"symbol_ids\":" << list(paused_symbols)
                 << ",\"bert_ids\":" << list(ids) << ",\"labels\":" << list(labels) << "}";
+        }
+        out << "],\"homographs\":[";
+        for (size_t i = 0; i < homographs.size(); ++i) {
+            out << (i ? "," : "") << q(homographs[i]);
         }
         out << "]}\n";
     }
