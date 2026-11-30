@@ -103,6 +103,7 @@ public:
         const auto & audio_input = *request.audio_input;
         const bool timestamps = runtime::parse_bool_option(
             runtime::find_option(request.options, {"return_timestamps"}).value_or("false"), "return_timestamps");
+        token_timestamps_ = parse_timestamp_unit(request);
         const auto mono = audio::convert_interleaved_audio_to_mono_linear_resampled(
             audio_input.samples, audio_input.sample_rate, audio_input.channels, 16000);
         const auto mode = audio::parse_audio_chunk_mode(request.options);
@@ -219,6 +220,7 @@ protected:
         stream_language_ = assets_->language_embedding(runtime::find_option(request.options, {"language"}).value_or(""));
         stream_timestamps_ = runtime::parse_bool_option(
             runtime::find_option(request.options, {"return_timestamps"}).value_or("false"), "return_timestamps");
+        token_timestamps_ = parse_timestamp_unit(request);
         const auto endpoint = runtime::find_option(request.options, {"endpoint_silence_ms"});
         stream_endpoint_ms_ = endpoint ? std::stoll(*endpoint) : 0;
         if (stream_endpoint_ms_ < 0) {
@@ -549,6 +551,14 @@ private:
         result.custom_schema_output = runtime::CustomSchemaOutput{"gigaam_asr.heads.v1", json::Value::make_object(std::move(data))};
     }
 
+    static bool parse_timestamp_unit(const runtime::TaskRequest & request) {
+        const auto unit = runtime::find_option(request.options, {"timestamp_unit"}).value_or("word");
+        if (unit != "word" && unit != "token") {
+            throw std::runtime_error("GigaAM timestamp_unit must be word or token");
+        }
+        return unit == "token";
+    }
+
     std::string piece_text(int32_t id, size_t head) const {
         const auto & pieces = assets_->pieces_for(head);
         return pieces.empty() ? assets_->characters.at(static_cast<size_t>(id)) : pieces.at(static_cast<size_t>(id)).text;
@@ -575,7 +585,8 @@ private:
         std::vector<runtime::WordTimestamp> words;
         if (stream_timestamps_) {
             words = stream_committed_words_;
-            size_t count = final ? stream_ids_.size() : 0;
+            // Tokens are final once emitted; a word may still grow.
+            size_t count = final || token_timestamps_ ? stream_ids_.size() : 0;
             for (size_t i = stream_ids_.size(); !final && i-- > 0;) {
                 const auto piece = piece_text(stream_ids_[i]);
                 if (piece == " " || piece.compare(0, 3, "\xE2\x96\x81") == 0) {
@@ -597,6 +608,19 @@ private:
     void append_words(const std::vector<int32_t> & ids, const std::vector<int64_t> & frames, size_t count,
         double start_sample, double frame_samples, double sample_ratio,
         std::vector<runtime::WordTimestamp> & out, size_t head) const {
+        if (token_timestamps_) {
+            // timestamp_unit=token: one entry per token at its emission frame; "▁" (a word start) becomes a space.
+            for (size_t i = 0; i < count; ++i) {
+                auto piece = piece_text(ids[i], head);
+                if (piece.compare(0, 3, "\xE2\x96\x81") == 0) {
+                    piece.replace(0, 3, " ");
+                }
+                out.push_back({{std::llround((start_sample + frames[i] * frame_samples) * sample_ratio),
+                                std::llround((start_sample + (frames[i] + 1) * frame_samples) * sample_ratio)},
+                               std::move(piece), 0.0f});
+            }
+            return;
+        }
         std::string word;
         bool has_word_tokens = false;
         int64_t first_frame = 0, last_frame = 0;
@@ -710,6 +734,7 @@ private:
     bool stream_timestamps_ = false;
     std::vector<float> stream_language_;
     bool offline_chunked_ = false;
+    bool token_timestamps_ = false;  // timestamp_unit=token
     double stream_frontend_ms_ = 0.0;
     std::unique_ptr<runtime::ILoadedVoiceModel> stream_vad_model_;
     std::unique_ptr<runtime::IVoiceTaskSession> stream_vad_session_;
