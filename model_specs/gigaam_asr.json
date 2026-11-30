@@ -84,10 +84,10 @@
       {
         "name": "audio_chunk_duration_sec",
         "type": "float",
-        "description": "Maximum duration of each audio chunk in seconds.",
+        "description": "Maximum duration of each audio chunk in seconds: up to 30 for Zapformer checkpoints (v4, Multilingual-v2: their long-form limit, the default), up to 25 for v3 and Multilingual (default 25).",
         "required": false,
         "min": 0.02,
-        "max": 25,
+        "max": 30,
         "default": 25
       }
     ],
@@ -113,11 +113,10 @@
       {
         "name": "future_context_ms",
         "type": "int",
-        "description": "Zapformer streaming sessions: future context per encoder chunk in milliseconds (160, 320 or 640). Lower values react faster.",
+        "description": "Zapformer checkpoints: future context per encoder chunk in milliseconds, one of the checkpoint's streaming contexts (160, 320 or 640). Streaming sessions default to the largest; offline sessions use full context unless it is set, and then decode with the chunked streaming encoder (transcribe(future_context_ms=...) upstream). Lower values react faster.",
         "required": false,
         "min": 40,
-        "max": 10000,
-        "default": 640
+        "max": 10000
       },
       {
         "name": "weight_type",
