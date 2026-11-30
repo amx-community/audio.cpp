@@ -49,6 +49,14 @@ struct GigaAMAssets {
     std::vector<float> language_embedding(std::string language) const;
 };
 
+// Head-specific RNN-T tensors of a further GigaAM-v4 head decoded from the same encoder output.
+struct GigaAMHeadWeights {
+    size_t head = 0;
+    modules::LinearWeights joint_encoder, joint_predictor, joint_output;
+    modules::LSTMCellWeights predictor;
+    core::TensorValue embedding;
+};
+
 struct GigaAMWeights {
     std::unique_ptr<core::BackendWeightStore> store;
     ConformerWeights encoder;
@@ -57,15 +65,23 @@ struct GigaAMWeights {
     modules::LinearWeights ctc, joint_encoder, joint_predictor, joint_output;
     modules::LSTMCellWeights predictor;
     core::TensorValue embedding;
+    std::vector<GigaAMHeadWeights> extra_heads;  // GigaAM-v4: more heads in the same pass
 };
 
 std::shared_ptr<const GigaAMAssets> load_gigaam_assets(const std::filesystem::path & path);
 std::unique_ptr<GigaAMWeights> load_gigaam_weights(
-    const GigaAMAssets & assets, core::ExecutionContext & execution, assets::TensorStorageType type, size_t head = 0);
+    const GigaAMAssets & assets, core::ExecutionContext & execution, assets::TensorStorageType type, size_t head = 0,
+    const std::vector<size_t> & extra_heads = {});
+
+struct GigaAMHeadTokens {
+    std::vector<int32_t> ids;
+    std::vector<int64_t> frames;
+};
 
 struct GigaAMDecodedTokens {
     std::vector<int32_t> ids;
     std::vector<int64_t> frames;
+    std::vector<GigaAMHeadTokens> extra_heads;  // in the order of GigaAMWeights::extra_heads
     int64_t encoder_frames = 0;
     double encoder_ms = 0.0;
     double inference_ms = 0.0;

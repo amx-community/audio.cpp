@@ -13,7 +13,8 @@ float scalar(const assets::TensorSource & source, const std::string & name) {
 }
 
 void load_zapformer_weights(GigaAMWeights & out, const GigaAMAssets & assets, core::BackendWeightStore & store,
-    const assets::TensorSource & source, assets::TensorStorageType type, const GigaAMHead & head) {
+    const assets::TensorSource & source, assets::TensorStorageType type, const GigaAMHead & head,
+    const std::vector<size_t> & extra_heads) {
     namespace binding = modules::binding;
     const auto & z = assets.zapformer_encoder;
     auto & w = out.zapformer;
@@ -80,20 +81,34 @@ void load_zapformer_weights(GigaAMWeights & out, const GigaAMAssets & assets, co
         w.language_fusion_out = linear("language_fusion.kernel.3");
     }
 
-    const auto h = "heads." + head.name;
-    out.predictor = binding::lstm_cell_from_source(store, source, h + ".decoder.lstm", 0,
-        head.predictor_hidden, head.predictor_hidden, type);
-    out.embedding = store.load_tensor(source, h + ".decoder.embed.weight", type,
-        {head.classes, head.predictor_hidden});
-    out.joint_encoder = linear(h + ".joint.enc");
-    out.joint_predictor = linear(h + ".joint.pred");
-    out.joint_output = linear(h + ".joint.joint_net.1");
+    const auto load_head = [&](const GigaAMHead & spec, size_t index, GigaAMHeadWeights & hw) {
+        const auto h = "heads." + spec.name;
+        hw.head = index;
+        hw.predictor = binding::lstm_cell_from_source(store, source, h + ".decoder.lstm", 0,
+            spec.predictor_hidden, spec.predictor_hidden, type);
+        hw.embedding = store.load_tensor(source, h + ".decoder.embed.weight", type,
+            {spec.classes, spec.predictor_hidden});
+        hw.joint_encoder = linear(h + ".joint.enc");
+        hw.joint_predictor = linear(h + ".joint.pred");
+        hw.joint_output = linear(h + ".joint.joint_net.1");
+    };
+    GigaAMHeadWeights primary;
+    load_head(head, out.head, primary);
+    out.predictor = primary.predictor;
+    out.embedding = primary.embedding;
+    out.joint_encoder = primary.joint_encoder;
+    out.joint_predictor = primary.joint_predictor;
+    out.joint_output = primary.joint_output;
+    for (const auto index : extra_heads) {
+        load_head(assets.heads.at(index), index, out.extra_heads.emplace_back());
+    }
 }
 
 }  // namespace
 
 std::unique_ptr<GigaAMWeights> load_gigaam_weights(
-    const GigaAMAssets & assets, core::ExecutionContext & execution, assets::TensorStorageType type, size_t head_index) {
+    const GigaAMAssets & assets, core::ExecutionContext & execution, assets::TensorStorageType type, size_t head_index,
+    const std::vector<size_t> & extra_heads) {
     namespace binding = modules::binding;
     auto out = std::make_unique<GigaAMWeights>();
     out->head = head_index;
@@ -116,7 +131,7 @@ std::unique_ptr<GigaAMWeights> load_gigaam_weights(
             store.load_f32_tensor(source, p + ".bias", {output})};
     };
     if (assets.zapformer) {
-        load_zapformer_weights(*out, assets, store, source, type, head);
+        load_zapformer_weights(*out, assets, store, source, type, head, extra_heads);
         store.upload();
         return out;
     }
