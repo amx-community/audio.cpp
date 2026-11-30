@@ -277,5 +277,6 @@ Streaming was checked against `GigaAMStreaming.transcribe_partial` from the same
 (PyTorch CPU, float32) at 160, 320 and 640 ms: the F16 package gives byte-identical text for both heads on
 `sample_16k.wav`, the GigaAM `example.wav`, four LibriSpeech files and two Russian recordings of 45 s and 5 min,
 and the same text for packets of 7 ms to 60 s. The encoder output differs from PyTorch by a relative L2 of
-5–8e-4 (F16), 1.2–1.5e-4 with `weight_type=f32`, and 2.3–2.9e-2 with Q8_0 (0.3–1.6 % of the words of the 5 min
+5–10e-4 (F16), 1–4e-6 with `weight_type=f32` (RoPE uses the checkpoint's F16 cos/sin tables, as PyTorch does; with
+exactly computed angles it was 1.2–1.5e-4), and 2.3–2.9e-2 with Q8_0 (0.3–1.6 % of the words of the 5 min
 recording differ, mostly punctuation and endings).
