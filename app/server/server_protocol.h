@@ -105,6 +105,28 @@ std::string timing_json(double wall_ms);
 std::string timing_json(double wall_ms,
                         const engine::runtime::AudioBuffer &audio);
 std::string ttft_timing_json(double ttft_ms);
+// Word timestamps on a transcription stream, in seconds and in samples of the input.
+std::string stream_words_json(const std::vector<engine::runtime::WordTimestamp> &words, int sample_rate);
+std::string stream_words_event_json(const std::string &type,
+                                    const std::vector<engine::runtime::WordTimestamp> &words,
+                                    int sample_rate);
+// ",\"words\":[...]" for a transcript.text.done event, or empty without words.
+std::string stream_words_field(const std::vector<engine::runtime::WordTimestamp> &words, int sample_rate);
+// One SSE event per voice-activity entry of a stream event (speech start/end, closed segment with its text).
+std::vector<std::string> stream_voice_activity_events_json(
+    const std::vector<engine::runtime::VoiceActivityEvent> &activity, int sample_rate);
+// ",\"segments\":[...]" for a transcript.text.done event, or empty without segments.
+std::string stream_segments_field(const std::vector<engine::runtime::SpeechSegment> &segments, int sample_rate);
+// The words a stream event adds to those already sent. Sessions either republish their whole word list
+// (it then starts with the sent words) or send only new words; both reach the client once.
+class StreamWordTracker {
+public:
+  std::vector<engine::runtime::WordTimestamp>
+  take(const std::vector<engine::runtime::WordTimestamp> &event_words);
+
+private:
+  std::vector<engine::runtime::WordTimestamp> sent_;
+};
 std::string live_speech_timing_json(double request_start_to_first_audio_ms,
                                     double input_end_ms);
 bool stream_event_has_output(const engine::runtime::StreamEvent &event, bool include_artifacts = false);

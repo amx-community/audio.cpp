@@ -859,6 +859,91 @@ double audio_rtf(double wall_ms, double duration_ms) {
   return duration_ms > 0.0 ? wall_ms / duration_ms : 0.0;
 }
 
+std::string stream_words_json(const std::vector<engine::runtime::WordTimestamp> &words, int sample_rate) {
+  std::ostringstream out;
+  out << "[";
+  for (size_t i = 0; i < words.size(); ++i) {
+    const auto &word = words[i];
+    out << (i != 0 ? "," : "") << "{\"word\":" << json_quote(word.word) << ",\"start\":"
+        << (static_cast<double>(word.span.start_sample) / sample_rate)
+        << ",\"end\":" << (static_cast<double>(word.span.end_sample) / sample_rate)
+        << ",\"start_sample\":" << word.span.start_sample
+        << ",\"end_sample\":" << word.span.end_sample << "}";
+  }
+  out << "]";
+  return out.str();
+}
+
+std::string stream_words_event_json(const std::string &type,
+                                    const std::vector<engine::runtime::WordTimestamp> &words,
+                                    int sample_rate) {
+  return "{\"type\":" + json_quote(type) + ",\"words\":" + stream_words_json(words, sample_rate) +
+         ",\"sample_rate\":" + std::to_string(sample_rate) + "}";
+}
+
+std::string stream_words_field(const std::vector<engine::runtime::WordTimestamp> &words, int sample_rate) {
+  if (words.empty()) {
+    return "";
+  }
+  return ",\"words\":" + stream_words_json(words, sample_rate) + ",\"sample_rate\":" + std::to_string(sample_rate);
+}
+
+static std::string stream_segment_json(const engine::runtime::SpeechSegment &segment, int sample_rate) {
+  std::ostringstream out;
+  out << "{\"start\":" << (static_cast<double>(segment.span.start_sample) / sample_rate)
+      << ",\"end\":" << (static_cast<double>(segment.span.end_sample) / sample_rate)
+      << ",\"start_sample\":" << segment.span.start_sample << ",\"end_sample\":" << segment.span.end_sample;
+  if (!segment.text.empty()) {
+    out << ",\"text\":" << json_quote(segment.text);
+  }
+  out << "}";
+  return out.str();
+}
+
+std::vector<std::string> stream_voice_activity_events_json(
+    const std::vector<engine::runtime::VoiceActivityEvent> &activity, int sample_rate) {
+  std::vector<std::string> events;
+  for (const auto &item : activity) {
+    using Kind = engine::runtime::VoiceActivityEvent::Kind;
+    const char *kind = item.kind == Kind::SpeechStart ? "speech_start"
+                       : item.kind == Kind::SpeechEnd ? "speech_end" : "segment";
+    std::ostringstream out;
+    out << "{\"type\":\"transcript.voice_activity\",\"kind\":\"" << kind << "\",\"time\":"
+        << (static_cast<double>(item.sample) / sample_rate) << ",\"sample\":" << item.sample;
+    if (item.segment.has_value()) {
+      out << ",\"segment\":" << stream_segment_json(*item.segment, sample_rate);
+    }
+    out << ",\"sample_rate\":" << sample_rate << "}";
+    events.push_back(out.str());
+  }
+  return events;
+}
+
+std::string stream_segments_field(const std::vector<engine::runtime::SpeechSegment> &segments, int sample_rate) {
+  if (segments.empty()) {
+    return "";
+  }
+  std::string out = ",\"segments\":[";
+  for (size_t i = 0; i < segments.size(); ++i) {
+    out += (i != 0 ? "," : "") + stream_segment_json(segments[i], sample_rate);
+  }
+  return out + "]";
+}
+
+std::vector<engine::runtime::WordTimestamp>
+StreamWordTracker::take(const std::vector<engine::runtime::WordTimestamp> &event_words) {
+  // A republished list repeats the sent words (their end may still be clipped at the very end).
+  bool republished = event_words.size() >= sent_.size() && !sent_.empty();
+  for (size_t i = 0; republished && i < sent_.size(); ++i) {
+    republished = event_words[i].word == sent_[i].word &&
+                  event_words[i].span.start_sample == sent_[i].span.start_sample;
+  }
+  std::vector<engine::runtime::WordTimestamp> fresh(
+      event_words.begin() + static_cast<std::ptrdiff_t>(republished ? sent_.size() : 0), event_words.end());
+  sent_.insert(sent_.end(), fresh.begin(), fresh.end());
+  return fresh;
+}
+
 std::string timing_json(double wall_ms) {
   std::ostringstream out;
   out << "{\"wall_ms\":" << wall_ms << "}";

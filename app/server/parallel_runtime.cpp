@@ -1450,6 +1450,8 @@ HttpResponse ParallelServerState::handle_transcription_multipart(
     std::string prompt;
     std::optional<int> busy_timeout_ms;
     bool stream = false;
+    bool word_timestamps = false;
+    std::unordered_map<std::string, std::string> extra_options;
     for (const auto & part : parts) {
         if (part.name == "file") {
             file_part = &part;
@@ -1471,6 +1473,13 @@ HttpResponse ParallelServerState::handle_transcription_multipart(
             if (*busy_timeout_ms < 0) {
                 throw std::runtime_error("busy_timeout_ms must be >= 0 (0 means no client-side bound)");
             }
+        } else if (part.name == "options") {
+            // Model request options as a JSON object, as on /v1/batches/transcriptions.
+            const auto option_fields = engine::io::json::parse(part.data);
+            extra_options = options_from_object(&option_fields);
+        } else if (part.name == "timestamp_granularities[]" || part.name == "timestamp_granularities") {
+            // OpenAI's field: "word" asks for word timestamps (the model's return_timestamps option).
+            word_timestamps = word_timestamps || part.data == "word";
         } else if (part.name == "stream") {
             if (part.data == "true" || part.data == "True" || part.data == "1") {
                 stream = true;
@@ -1514,10 +1523,16 @@ HttpResponse ParallelServerState::handle_transcription_multipart(
 
     auto & model = require_model(body);
     auto request_lease = bind_request(model, busy_timeout_ms);
-    const auto request = apply_default_request_options(
+    auto request = apply_default_request_options(
         model.config.default_request_options,
         build_openai_transcription_request(
             body, request_base_, model.accepts_language, &file_part->data));
+    for (const auto & [key, value] : extra_options) {
+        request.options[key] = value;
+    }
+    if (word_timestamps) {
+        request.options["return_timestamps"] = "true";
+    }
     if (stream) {
         if (detail) {
             return error_response(400, kDetailStreamUnsupported, "invalid_request_error");
@@ -1775,6 +1790,7 @@ HttpResponse ParallelServerState::run_transcription_stream(
         diarization = model.task.task == engine::runtime::VoiceTaskKind::Diarization;
     }
     return sse_response([this, model_ptr, request, busy_timeout_ms, diarization, request_lease](HttpStreamWriter & writer) {
+        StreamWordTracker word_tracker;
         const auto timed_result = run_streaming_model(
             *model_ptr,
             request,
@@ -1790,14 +1806,17 @@ HttpResponse ParallelServerState::run_transcription_stream(
                     write_sse(writer, "{\"type\":\"transcript.text.partial\",\"text\":" +
                         json_quote(event.partial_text_snapshot->text) + "}");
                 }
-                if (!event.partial_text.has_value() || event.partial_text->text.empty()) {
-                    return;
+                if (event.partial_text.has_value() && !event.partial_text->text.empty()) {
+                    write_sse(writer, "{\"type\":\"transcript.text.delta\",\"delta\":" +
+                        json_quote(event.partial_text->text) + "}");
                 }
-                write_sse(
-                    writer,
-                    "{\"type\":\"transcript.text.delta\",\"delta\":" +
-                        json_quote(event.partial_text->text) +
-                        "}");
+                const auto words = word_tracker.take(event.word_timestamps);
+                if (!words.empty()) {
+                    write_sse(writer, stream_words_event_json("transcript.words.delta", words, request.audio_input->sample_rate));
+                }
+                for (const auto & activity : stream_voice_activity_events_json(event.voice_activity, request.audio_input->sample_rate)) {
+                    write_sse(writer, activity);
+                }
             },
             busy_timeout_ms, request_lease);
         if (diarization) {
@@ -1813,6 +1832,8 @@ HttpResponse ParallelServerState::run_transcription_stream(
             writer,
             "{\"type\":\"transcript.text.done\",\"text\":" +
                 json_quote(timed_result.result.text_output->text) +
+                stream_words_field(timed_result.result.word_timestamps, request.audio_input->sample_rate) +
+                stream_segments_field(timed_result.result.speech_segments, request.audio_input->sample_rate) +
                 ",\"timing\":" +
                 ttft_timing_json(require_ttft_ms(timed_result.ttft_ms)) +
                 "}");
@@ -2054,6 +2075,18 @@ HttpResponse ParallelServerState::handle_transcription_live(const HttpRequest & 
         audio_contract.sample_rate = sample_rate;
         audio_contract.channels = channels;
         task_request.audio_input = std::move(audio_contract);
+        // Model request options as a URL-encoded JSON object, e.g. options={"endpoint_silence_ms":"300"}.
+        if (const std::string raw = decoded_query_param(request.query, "options"); !raw.empty()) {
+            const auto option_fields = engine::io::json::parse(raw);
+            for (const auto & [key, value] : options_from_object(&option_fields)) {
+                task_request.options[key] = value;
+            }
+        }
+        // "word" asks for word timestamps, as the multipart field of the same name.
+        if (query_param(request.query, "timestamp_granularities") == "word" ||
+            query_param(request.query, "timestamp_granularities[]") == "word") {
+            task_request.options["return_timestamps"] = "true";
+        }
         const std::string language = decoded_query_param(request.query, "language");
         // Recognition-context biasing (hotwords), same meaning as the multipart
         // route's `prompt` field; URL-encoded because it rides in the query.
@@ -2083,6 +2116,7 @@ HttpResponse ParallelServerState::handle_transcription_live(const HttpRequest & 
             HttpStreamWriter & writer) {
             const minitts::app::AudioStreamFormat format{sample_rate, channels};
             const auto audio = minitts::app::make_pcm_chunk_stream(*pcm_input, format, sample_format);
+            StreamWordTracker word_tracker;
             const auto timed_result = run_streaming_model_from(
                 *model_ptr,
                 task_request,
@@ -2098,14 +2132,17 @@ HttpResponse ParallelServerState::handle_transcription_live(const HttpRequest & 
                         write_sse(writer, "{\"type\":\"transcript.text.partial\",\"text\":" +
                             json_quote(event.partial_text_snapshot->text) + "}");
                     }
-                    if (!event.partial_text.has_value() || event.partial_text->text.empty()) {
-                        return;
+                    if (event.partial_text.has_value() && !event.partial_text->text.empty()) {
+                        write_sse(writer, "{\"type\":\"transcript.text.delta\",\"delta\":" +
+                            json_quote(event.partial_text->text) + "}");
                     }
-                    write_sse(
-                        writer,
-                        "{\"type\":\"transcript.text.delta\",\"delta\":" +
-                            json_quote(event.partial_text->text) +
-                            "}");
+                    const auto words = word_tracker.take(event.word_timestamps);
+                    if (!words.empty()) {
+                        write_sse(writer, stream_words_event_json("transcript.words.delta", words, sample_rate));
+                    }
+                    for (const auto & activity : stream_voice_activity_events_json(event.voice_activity, sample_rate)) {
+                        write_sse(writer, activity);
+                    }
                 },
                 busy_timeout_ms, request_lease);
             if (diarization) {
@@ -2121,6 +2158,8 @@ HttpResponse ParallelServerState::handle_transcription_live(const HttpRequest & 
                 writer,
                 "{\"type\":\"transcript.text.done\",\"text\":" +
                     json_quote(timed_result.result.text_output->text) +
+                    stream_words_field(timed_result.result.word_timestamps, sample_rate) +
+                    stream_segments_field(timed_result.result.speech_segments, sample_rate) +
                     ",\"timing\":" +
                     ttft_timing_json(require_ttft_ms(timed_result.ttft_ms)) +
                     "}");
