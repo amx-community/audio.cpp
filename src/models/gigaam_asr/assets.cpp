@@ -258,6 +258,7 @@ void load_zapformer_config(GigaAMAssets & out, const io::json::Value & config) {
     auto & z = out.zapformer_encoder;
     out.zapformer = true;
     z.shifted_swish = activation == "swish";
+    z.max_seq_len = json::optional_i64(encoder, "max_seq_len", 10000);
     z.features = json::optional_i64(encoder, "in_channels", 64);
     const auto frontend = encoder_array(encoder, "frontend_channels", 3);
     std::copy(frontend.begin(), frontend.end(), z.frontend_channels);
@@ -274,6 +275,9 @@ void load_zapformer_config(GigaAMAssets & out, const io::json::Value & config) {
     for (size_t i = 0; i < n; ++i) {
         if (qdims[i] % 2 != 0 || (kernels[i] != 0 && kernels[i] % 2 == 0)) {
             throw std::runtime_error("GigaAM Zapformer stack has an unsupported head or kernel width");
+        }
+        if (qdims[i] != qdims[0]) {
+            throw std::runtime_error("GigaAM Zapformer port expects one query_head_dim for all stacks (one RoPE table)");
         }
         z.stacks.push_back({dims[i], layers[i], heads[i], qdims[i], vdims[i], multiples[i], kernels[i], ds[i]});
     }
