@@ -73,6 +73,17 @@
         "default": "auto"
       },
       {
+        "name": "timestamp_unit",
+        "type": "enum",
+        "description": "With return_timestamps: word timestamps (default) or one entry per decoder token at its emission frame (40 ms; for SentencePiece heads a leading space marks a word start).",
+        "values": [
+          "word",
+          "token"
+        ],
+        "required": false,
+        "default": "word"
+      },
+      {
         "name": "endpoint_silence_ms",
         "type": "int",
         "description": "Zapformer streaming: end the segment after this much silence, as detected by the streaming VAD in gigaam_asr.vad_model_path, and decode the rest of the chunk at once; the next speech starts a fresh stream. 0 disables.",
