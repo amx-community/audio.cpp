@@ -210,14 +210,15 @@ Word timestamps on a stream: add `-F 'timestamp_granularities[]=word'` (the Open
 request option, so a model without word timestamps rejects the request. The final event then carries the words:
 
 ```text
-data: {"type":"transcript.text.done","text":"...","words":[{"word":"Some","start":0.96,"end":1.04,"start_sample":15360,"end_sample":16640}],"sample_rate":16000,"timing":{...}}
+data: {"type":"transcript.text.done","text":"...","words":[{"word":"Some","start":0.96,"end":1.04,"start_sample":15360,"end_sample":16640,"confidence":0.97}],"sample_rate":16000,"timing":{...}}
 ```
 
-`start`/`end` are seconds and `start_sample`/`end_sample` samples of the audio as sent. A model that fixes words
+`start`/`end` are seconds and `start_sample`/`end_sample` samples of the audio as sent; `confidence` is the model's word
+confidence (0 when the model does not give one). A model that fixes words
 while it decodes also sends them as they are fixed, each word once, after the text delta of the same update:
 
 ```text
-data: {"type":"transcript.words.delta","words":[{"word":"Some","start":0.96,"end":1.04,"start_sample":15360,"end_sample":16640}],"sample_rate":16000}
+data: {"type":"transcript.words.delta","words":[{"word":"Some","start":0.96,"end":1.04,"start_sample":15360,"end_sample":16640,"confidence":0.97}],"sample_rate":16000}
 ```
 
 Models that report voice activity in their stream (endpointing) add one event per entry, and the final event

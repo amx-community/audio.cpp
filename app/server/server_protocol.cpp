@@ -868,7 +868,8 @@ std::string stream_words_json(const std::vector<engine::runtime::WordTimestamp> 
         << (static_cast<double>(word.span.start_sample) / sample_rate)
         << ",\"end\":" << (static_cast<double>(word.span.end_sample) / sample_rate)
         << ",\"start_sample\":" << word.span.start_sample
-        << ",\"end_sample\":" << word.span.end_sample << "}";
+        << ",\"end_sample\":" << word.span.end_sample
+        << ",\"confidence\":" << word.confidence << "}";
   }
   out << "]";
   return out.str();
