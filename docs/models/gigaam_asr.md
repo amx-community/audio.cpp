@@ -141,6 +141,13 @@ the chunks are `transcribe_longform`'s segments, and quiet speech that Silero dr
 is kept ([measurements](gigaam_vad.md#measured)). It is offline only; streaming
 endpoints keep using a streaming VAD such as Silero.
 
+For GigaAM-v4 with Silero (or another generic VAD), VAD segmentation uses `transcribe_longform`'s settings: speech
+from 0.1 s with hysteresis 0.5 / 0.35 (Silero), pauses up to 0.7 s merged, 0.2 s of padding, segments of at most
+`audio_chunk_duration_sec`. On two hours of English podcasts with a manual reference it matched `transcribe_longform`
+(WER 5.97 against 5.92 %, raw head 5.65 against 5.65 %); on an hour of Golos commands it was 0.36 points behind
+(5.18 against 4.82 %), and both clearly ahead of the quiet-energy chunking (6.4 %). v3 and Multilingual keep the
+framework chunker's 0.5 s merge gap and 0.25 s padding.
+
 Use `--session-option weight_type=<type>` only to override the packaged tensor
 storage type at load time.
 
