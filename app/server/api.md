@@ -204,6 +204,44 @@ transcript to replace in the display, never append to the committed deltas.
 For these models, deltas contain finalized segments only. Other models retain
 their existing event behavior. See [Phonon-2](../../docs/models/phonon2_asr.md).
 
+Word timestamps on a stream: add `-F 'timestamp_granularities[]=word'` (the OpenAI field; on
+`/v1/audio/transcriptions/live` the query parameter `timestamp_granularities=word`), or set
+`"return_timestamps": "true"` in the model's `default_request_options`. Both set the model's `return_timestamps`
+request option, so a model without word timestamps rejects the request. The final event then carries the words:
+
+```text
+data: {"type":"transcript.text.done","text":"...","words":[{"word":"Some","start":0.96,"end":1.04,"start_sample":15360,"end_sample":16640}],"sample_rate":16000,"timing":{...}}
+```
+
+`start`/`end` are seconds and `start_sample`/`end_sample` samples of the audio as sent. A model that fixes words
+while it decodes also sends them as they are fixed, each word once, after the text delta of the same update:
+
+```text
+data: {"type":"transcript.words.delta","words":[{"word":"Some","start":0.96,"end":1.04,"start_sample":15360,"end_sample":16640}],"sample_rate":16000}
+```
+
+Models that report voice activity in their stream (endpointing) add one event per entry, and the final event
+lists the closed segments:
+
+```text
+data: {"type":"transcript.voice_activity","kind":"speech_start","time":0.098,"sample":4704,"sample_rate":48000}
+data: {"type":"transcript.voice_activity","kind":"segment","time":6.112,"sample":293376,"segment":{"start":0,"end":6.112,"start_sample":0,"end_sample":293376,"text":"..."},"sample_rate":48000}
+data: {"type":"transcript.text.done","text":"...","segments":[{"start":0,"end":6.112,"start_sample":0,"end_sample":293376,"text":"..."}],"timing":{...}}
+```
+
+`kind` is `speech_start`, `speech_end` or `segment`. Model request options that have no form field of their own
+go in an `options` part holding a JSON object (as on [native transcription batches](#post-v1batchestranscriptions)),
+e.g. `-F 'options={"endpoint_silence_ms":"300"}'`; on the live route, as the URL-encoded `options` query
+parameter.
+
+Which models do what: `gigaam_asr` (GigaAM-v4 in streaming mode) sends `transcript.words.delta` as words
+complete (a word is fixed once the next one has started) and all words in `transcript.text.done`;
+with `endpoint_silence_ms` and a streaming VAD it also sends `speech_start` and `segment` events;
+`kroko_asr` with `enable_endpoint` sends `segment` events; `nemotron_asr` with `return_timestamps` returns its
+timestamps only with the final result, so they appear in `transcript.text.done`; `voxtral_realtime` has no word timestamps and keeps the plain text events. The word
+list in `transcript.text.done` is complete; do not append it to the deltas. Without timestamps both events keep
+their previous shape.
+
 `stream=true` streams the *output* of an already-uploaded file: the whole
 recording is sent first, and the deltas describe decoding it. It can shorten
 time to the first transcript on long audio, but nothing appears during the
@@ -314,6 +352,8 @@ Because the body carries audio rather than JSON, parameters are query parameters
 | `sample_format` | `s16le` | `s16le` or `f32le` |
 | `language` | unset | passed through to the model |
 | `prompt` | unset | URL-encoded recognition context (hotwords, spellings), same as the multipart `prompt` field |
+| `options` | unset | URL-encoded JSON object of model request options, e.g. `%7B%22endpoint_silence_ms%22%3A%22300%22%7D` for `{"endpoint_silence_ms":"300"}` |
+| `timestamp_granularities` | unset | `word` asks for word timestamps (`transcript.words.delta` and `words` in `transcript.text.done`, see [above](#post-v1audiotranscriptions)) |
 | `busy_timeout_ms` | model policy | how long to wait for the model lock, as elsewhere; clamped by the configured ceiling, so a request can shorten its own wait but never weaken the guard |
 
 ```bash

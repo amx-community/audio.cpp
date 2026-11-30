@@ -156,6 +156,17 @@ Send JSON to `/v1/audio/transcriptions/details` with the configured model ID:
 ```
 
 The response contains `words`, and `segments` for chunked longform audio.
+
+A model configured with `"mode": "streaming"` streams over `/v1/audio/transcriptions` with `stream=true` and over
+`/v1/audio/transcriptions/live` (raw PCM at any rate). Ask for words with `timestamp_granularities[]=word`
+(live: `timestamp_granularities=word`) and pass request options such as `endpoint_silence_ms` in `options`;
+the SSE stream then carries `transcript.words.delta`, `transcript.voice_activity` and the full word and segment
+lists in `transcript.text.done` (see `app/server/api.md`):
+
+```bash
+ffmpeg -i speech.wav -ar 48000 -ac 2 -f s16le - | curl -N -X POST -H 'Expect:' -T - \
+  'http://127.0.0.1:8080/v1/audio/transcriptions/live?model=gigaam-v4-stream&sample_rate=48000&channels=2&timestamp_granularities=word&options=%7B%22endpoint_silence_ms%22%3A%22300%22%7D'
+```
 Their `start_sample` and `end_sample` values use the response's `sample_rate`.
 The multipart transcription route does not forward custom `options`; use the
 JSON request above to select timestamp or chunking options.
