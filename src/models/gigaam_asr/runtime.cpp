@@ -138,7 +138,7 @@ struct GigaAMRuntime::Impl {
         auto & encoded = state->encoded;
         size_t layers = weights.encoder.layers.size();
         for (const auto & stack : weights.zapformer.stacks) layers += stack.layers.size();
-        encoder = std::make_unique<Graph>(execution, lengths.size() * (512 + 256 * layers), "gigaam_asr.encoder");
+        encoder = std::make_unique<Graph>(execution, lengths.size() * (512 + 320 * layers), "gigaam_asr.encoder");
         auto ctx = encoder->build_context();
         if (assets.zapformer) {
             return build_zapformer(lengths, std::move(state));
@@ -789,7 +789,7 @@ struct GigaAMRuntime::Impl {
             state->config = config;
             size_t layers = 0;
             for (const auto & s : weights.zapformer.stacks) layers += s.layers.size();
-            state->graph = std::make_unique<Graph>(execution, 1024 + 384 * layers, "gigaam_asr.stream_encoder");
+            state->graph = std::make_unique<Graph>(execution, 1024 + 448 * layers, "gigaam_asr.stream_encoder");
             auto ctx = state->graph->build_context();
             state->encoder = build_zapformer_stream_encoder(ctx, assets.zapformer_encoder, config, weights.zapformer);
             state->projected = head_output(ctx, state->encoder.encoded, config.chunk, weights.head,
