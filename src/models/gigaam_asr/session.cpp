@@ -104,6 +104,7 @@ public:
         const bool timestamps = runtime::parse_bool_option(
             runtime::find_option(request.options, {"return_timestamps"}).value_or("false"), "return_timestamps");
         token_timestamps_ = parse_timestamp_unit(request);
+        runtime_->set_hotwords(hotwords_for(request));
         const auto mono = audio::convert_interleaved_audio_to_mono_linear_resampled(
             audio_input.samples, audio_input.sample_rate, audio_input.channels, 16000);
         const auto mode = audio::parse_audio_chunk_mode(request.options);
@@ -224,6 +225,7 @@ protected:
         stream_timestamps_ = runtime::parse_bool_option(
             runtime::find_option(request.options, {"return_timestamps"}).value_or("false"), "return_timestamps");
         token_timestamps_ = parse_timestamp_unit(request);
+        runtime_->set_hotwords(hotwords_for(request));
         const auto endpoint = runtime::find_option(request.options, {"endpoint_silence_ms"});
         stream_endpoint_ms_ = endpoint ? std::stoll(*endpoint) : 0;
         if (stream_endpoint_ms_ < 0) {
@@ -559,6 +561,24 @@ private:
         data.emplace("transcript_head", json::Value::make_string(assets_->heads[head_].name));
         data.emplace("heads", json::Value::make_object(std::move(heads)));
         result.custom_schema_output = runtime::CustomSchemaOutput{"gigaam_asr.heads.v1", json::Value::make_object(std::move(data))};
+    }
+
+    // hotwords (or the request text when the option is absent, as the server's prompt field) with hotwords_score:
+    // bonuses for their SentencePiece pieces in the greedy RNN-T search of the session's head.
+    std::shared_ptr<const HotwordAutomaton> hotwords_for(const runtime::TaskRequest & request) const {
+        auto text = runtime::find_option(request.options, {"hotwords"});
+        if (!text && request.text_input && !request.text_input->text.empty()) text = request.text_input->text;
+        if (!text || text->empty()) {
+            return nullptr;
+        }
+        if (!assets_->rnnt || assets_->pieces_for(head_).empty()) {
+            throw std::runtime_error("GigaAM hotwords need RNN-T heads with a SentencePiece vocabulary (v3/v4 rnnt, Multilingual-v2)");
+        }
+        const float score = runtime::parse_float_option(request.options, {"hotwords_score"}).value_or(2.0f);
+        std::vector<std::string> vocabulary;
+        for (const auto & piece : assets_->pieces_for(head_)) vocabulary.push_back(piece.text);
+        return std::make_shared<HotwordAutomaton>(parse_hotwords(*text), vocabulary,
+            static_cast<int32_t>(assets_->heads.at(head_).classes - 1), score);
     }
 
     static bool parse_timestamp_unit(const runtime::TaskRequest & request) {
