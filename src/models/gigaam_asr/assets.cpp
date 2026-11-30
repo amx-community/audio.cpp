@@ -83,6 +83,19 @@ std::shared_ptr<const GigaAMAssets> load_gigaam_assets(const std::filesystem::pa
         throw std::runtime_error("GigaAM requires the v3/multilingual rotary Conformer architecture");
     }
     const auto & head = config.require("head");
+    if (json::optional_string(config, "model_name", "") == "vad") {
+        // GigaAM's long-form VAD: one sigmoid output per frame, no decoding or tokenizer.
+        out->vad = true;
+        out->classes = json::require_i64(head, "num_classes");
+        if (out->classes != 1 || json::require_i64(head, "feat_in") != c.hidden_size) {
+            throw std::runtime_error("GigaAM VAD expects a one-class head on the encoder output");
+        }
+        if (const auto * vad = config.find("vad")) {
+            out->vad_window_sec = json::optional_f32(*vad, "window_sec", 10.0f);
+        }
+        load_frontend(*out, config, c.features);
+        return out;
+    }
     const auto & decoding = config.require("decoding");
     const auto decoder_type = json::require_string(decoding, "_target_");
     out->rnnt = decoder_type == "modeling_gigaam.RNNTGreedyDecoding";
