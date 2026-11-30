@@ -129,6 +129,38 @@ def convert_zapformer(args, cfg):
     print(f"Converted Zapformer {cfg.get('model_name')}: {len(tensors)} tensors, storage={args.type}")
 
 
+def convert_vad(args):
+    """GigaAM's long-form VAD (vad.safetensors + vad_config.json next to a GigaAM-v4 or Multilingual-v2 snapshot): a
+    small v3-style rotary Conformer with a one-class CTC head that scores speech every 40 ms. Tensors are stored as
+    they are (F32)."""
+    from safetensors.numpy import load_file, save_file
+
+    cfg = json.loads((args.source / "vad_config.json").read_text())
+    if cfg.get("model_name") != "vad":
+        raise ValueError("Expected GigaAM's vad_config.json (model_name vad)")
+    tensors = load_file(str(args.source / "vad.safetensors"))
+    args.staging_dir.mkdir(parents=True, exist_ok=True)
+    save_file(tensors, str(args.staging_dir / "model.safetensors"))
+    (args.staging_dir / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    command = [
+        str(args.converter.resolve()),
+        "--input", str(args.staging_dir / "model.safetensors"),
+        "--output", str(args.output), "--type", "orig",
+        "--family", "gigaam_asr", "--model-spec", str(args.spec),
+        "--root", str(args.staging_dir),
+        "--sidecar", f"{args.staging_dir / 'config.json'}=config.json",
+    ]
+    if args.overwrite:
+        command += ["--overwrite"]
+    if args.command_out:
+        args.command_out.write_text("\n".join(command) + "\n")
+        print(f"Staged GigaAM VAD: {len(tensors)} tensors; command in {args.command_out}")
+        return
+    subprocess.run(command, check=True)
+    print(f"Converted GigaAM VAD: {len(tensors)} tensors")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="Local Hugging Face model snapshot")
@@ -140,9 +172,14 @@ def main():
     parser.add_argument("--type", choices=["orig", "f16", "f32", "q8_0"], default="orig",
                         help="Original precision, F16 weights with F32 frontend and normalization, "
                              "F32 or Q8_0 encoder matrices (Zapformer only)")
+    parser.add_argument("--vad", action="store_true",
+                        help="Convert the snapshot's long-form VAD (vad.safetensors, vad_config.json) instead of the ASR model")
     parser.add_argument("--command-out", type=Path,
                         help="Zapformer only: stage, then write the audiocpp_gguf command (one argument per line) here")
     args = parser.parse_args()
+    if args.vad:
+        convert_vad(args)
+        return
 
     raw_config = json.loads((args.source / "config.json").read_text())["cfg"]
     if raw_config.get("encoder", {}).get("_target_", "").endswith("ZapformerEncoder"):
