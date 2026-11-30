@@ -2,6 +2,7 @@
 
 #include "engine/models/gigaam_asr/conformer.h"
 #include "engine/models/gigaam_asr/frontend.h"
+#include "engine/models/gigaam_asr/hotwords.h"
 #include "engine/models/gigaam_asr/zapformer.h"
 #include "engine/framework/assets/resource_bundle.h"
 #include "engine/framework/core/backend_weight_store.h"
@@ -97,6 +98,8 @@ public:
     // 4 * config.chunk time-major mel frames (fewer only at the end) and returns the new tokens, with frames counted
     // from the start of the stream.
     void stream_begin(const ZapformerStreamConfig & config);
+    // Hotword bonuses for the session's head (RNN-T), until replaced; nullptr turns them off.
+    void set_hotwords(std::shared_ptr<const HotwordAutomaton> hotwords);
     GigaAMDecodedTokens stream_chunk(const float * mel, int64_t mel_frames, bool timestamps = false);
 
 private:

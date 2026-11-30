@@ -96,6 +96,8 @@ struct GigaAMRuntime::Impl {
         std::unique_ptr<Graph> predictor, joint;
         TensorValue label, has_label, hidden, cell, next_hidden, next_cell, prediction;
         TensorValue joint_frame, joint_prediction, next_label, logits;
+        std::shared_ptr<const HotwordAutomaton> hotwords;
+        int32_t hotword_state = 0;
     };
     std::vector<Decoder> head_decoders;
 
@@ -315,6 +317,7 @@ struct GigaAMRuntime::Impl {
 
     // RNN-T greedy decoding state: the predictor output for the last emitted label (blank at the start).
     void reset_decoder(Decoder & d) {
+        d.hotword_state = 0;
         const int32_t blank = static_cast<int32_t>(assets.classes - 1);
         const std::vector<float> zeros(static_cast<size_t>(assets.predictor_hidden), 0.0f);
         core::write_tensor_f32(d.hidden, zeros);
@@ -340,15 +343,23 @@ struct GigaAMRuntime::Impl {
             for (int64_t symbol = 0; symbol < assets.max_symbols_per_step; ++symbol) {
                 d.joint->compute();
                 int32_t token;
-                ggml_backend_tensor_get(d.next_label.tensor, &token, 0, sizeof(token));
+                const bool boosted = d.hotwords && !d.hotwords->empty();
+                if (boosted) {
+                    // Hotwords: the joint logits with the automaton's bonuses decide instead of the plain argmax.
+                    ggml_backend_tensor_get(d.logits.tensor, logits.data(), 0, logits.size() * sizeof(float));
+                    token = d.hotwords->select(logits, d.hotword_state);
+                } else {
+                    ggml_backend_tensor_get(d.next_label.tensor, &token, 0, sizeof(token));
+                }
                 if (token == blank) {
                     break;
                 }
                 ids.push_back(token);
+                if (boosted) d.hotword_state = d.hotwords->step(d.hotword_state, token);
                 if (timestamps) {
                     frames.push_back(frame_offset + t);
                     if (assets.zapformer) {
-                        ggml_backend_tensor_get(d.logits.tensor, logits.data(), 0, logits.size() * sizeof(float));
+                        if (!boosted) ggml_backend_tensor_get(d.logits.tensor, logits.data(), 0, logits.size() * sizeof(float));
                         probs.push_back(token_probability(logits.data(), assets.classes, token));
                     }
                 }
@@ -516,6 +527,10 @@ GigaAMRuntime::~GigaAMRuntime() = default;
 
 GigaAMDecodedTokens GigaAMRuntime::transcribe(const audio::AudioTensor & features, bool timestamps) {
     return impl_->infer(features, timestamps);
+}
+
+void GigaAMRuntime::set_hotwords(std::shared_ptr<const HotwordAutomaton> hotwords) {
+    if (!impl_->head_decoders.empty()) impl_->head_decoders[0].hotwords = std::move(hotwords);
 }
 
 void GigaAMRuntime::stream_begin(const ZapformerStreamConfig & config) {
