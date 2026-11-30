@@ -90,6 +90,11 @@ For CPU inference, use `--backend cpu --threads 8`. Long recordings are split
 automatically and the chunk transcripts are joined in order.
 Add `--words-out words.json` to enable and save word timestamps. Add
 `--segments-out segments.json` to save the longform chunk boundaries and text.
+Hotwords (`--request-option hotwords="Kubernetes, PostgreSQL"`) bias the greedy RNN-T search toward the given words
+with the bonus-only automaton of Phonon-2's hotwords. On two hours of English tech podcasts a list of twelve show and
+guest names raised the correctly written occurrences of the most frequent ones (3 → 6 of 6, 12 → 15 of 17, 40 → 43 of
+44) while the WER stayed the same (6.02 → 5.98 %, raw head 5.67 → 5.64 %).
+
 Word timestamps come from decoder token emission frames, not forced alignment. For GigaAM-v4 each word also has a
 `confidence`: the geometric mean of the softmax probabilities of its tokens when they were emitted (on two hours of
 English podcasts, 53 % of the words below 0.5 were wrong against 2.3 % overall).
@@ -191,6 +196,8 @@ JSON request above to select timestamp or chunking options.
 |---|---|---|
 | `return_timestamps` | `false` | Include word start/end times; enabled automatically by CLI `--words-out`. |
 | `audio_chunk_mode` | `auto` | `auto` and `quiet_energy` split near quiet points; `fixed` uses equal-duration chunks; `vad` uses the selected VAD; `none` processes the whole recording at once. |
+| `hotwords` | Empty | RNN-T checkpoints: words or phrases to favor (comma, semicolon or newline separated, or a JSON list of strings or `{word, spoken}` objects); the request text (the server's `prompt`) is used when the option is absent. |
+| `hotwords_score` | `2` | Bonus per matched hotword piece added to the joint logits (0 to 100). |
 | `timestamp_unit` | `word` | With `return_timestamps`: `word`, or `token` for one entry per decoder token at its emission frame (40 ms; a leading space marks a SentencePiece word start). |
 | `endpoint_silence_ms` | `0` | Streaming only: end the segment after this much silence, detected by the streaming VAD in `gigaam_asr.vad_model_path`; `0` disables. |
 | `audio_chunk_duration_sec` | `30` (v4), `25` | Maximum chunk duration: 0.02 to 30 seconds for GigaAM-v4 (its long-form limit), to 25 for v3 and Multilingual. Ignored by `none`; disabling chunking increases memory use on long recordings. |
