@@ -4,7 +4,6 @@
 
 #include "engine/framework/modules/activation_modules.h"
 #include "engine/framework/modules/attention/scaled_dot_product_attention.h"
-#include "engine/framework/modules/positional_modules.h"
 #include "engine/framework/modules/primitive_modules.h"
 #include "engine/framework/modules/structural_modules.h"
 
@@ -100,6 +99,62 @@ TensorValue first_frames_4d(core::ModuleBuildContext & ctx, const TensorValue & 
     return wrap(view, {1, count, x.shape.dims[2], x.shape.dims[3]});
 }
 
+// rope_from_tables on the CPU as one node: y = t * C + swap(t) * S with t * C and swap(t) * S rounded to F32 before the
+// sum, as the separate mul and add nodes do, so the result is the same bit for bit. The ggml form is 7 nodes per query
+// and key (cont, a mul_mat with the permutation, 2 get_rows, 2 mul, add) and cost the encoder about 10 % against
+// upstream's ggml_rope.
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("fp-contract=off")))
+#endif
+void rope_tables_op(ggml_tensor * dst, int ith, int nth, void *) {
+    const ggml_tensor * x = dst->src[0];
+    const ggml_tensor * pos = dst->src[1];
+    const ggml_tensor * cos_table = dst->src[2];
+    const ggml_tensor * sin_table = dst->src[3];
+    const int64_t dim = dst->ne[0], heads = dst->ne[1], n = dst->ne[2];
+    const int64_t rows = heads * n, per = (rows + nth - 1) / nth;
+    const int64_t r0 = per * ith, r1 = std::min(rows, r0 + per);
+    for (int64_t r = r0; r < r1; ++r) {
+        const int64_t h = r % heads, i = r / heads;
+        const int32_t p = *reinterpret_cast<const int32_t *>(static_cast<const char *>(pos->data) + i * pos->nb[0]);
+        GGML_ASSERT(p >= 0 && p < cos_table->ne[1]);
+        const auto * c = reinterpret_cast<const float *>(static_cast<const char *>(cos_table->data) + p * cos_table->nb[1]);
+        const auto * s = reinterpret_cast<const float *>(static_cast<const char *>(sin_table->data) + p * sin_table->nb[1]);
+        const char * xr = static_cast<const char *>(x->data) + h * x->nb[1] + i * x->nb[2];
+        auto * y = reinterpret_cast<float *>(static_cast<char *>(dst->data) + h * dst->nb[1] + i * dst->nb[2]);
+        for (int64_t j = 0; j < dim; ++j) {
+            const float t = *reinterpret_cast<const float *>(xr + j * x->nb[0]);
+            const float u = *reinterpret_cast<const float *>(xr + (j ^ 1) * x->nb[0]);
+            const float a = t * c[j];
+            const float b = u * s[j];
+            y[j] = a + b;
+        }
+    }
+}
+
+// RoPE with the checkpoint's tables (apply_rope in modeling_gigaam): y[2i] = x[2i] cos - x[2i+1] sin and
+// y[2i+1] = x[2i+1] cos + x[2i] sin, written as y = x * C + swap(x) * S with rows of C = (c0, c0, c1, c1, ...) and
+// S = (-s0, s0, -s1, s1, ...) gathered at `positions`; swap(x) exchanges the two elements of each pair (a permutation
+// matrix, exact in F32). x is [1, n, heads, head_dim].
+// On the CPU one custom node (rope_tables_op); other backends get the same math from ggml ops.
+TensorValue rope_from_tables(core::ModuleBuildContext & ctx, const TensorValue & x, const TensorValue & positions,
+    const ZapformerWeights & weights) {
+    ggml_context * g = ctx.ggml;
+    const int64_t n = x.shape.dims[1], heads = x.shape.dims[2], dim = x.shape.dims[3];
+    if (ctx.backend_type == core::BackendType::Cpu && x.tensor->type == GGML_TYPE_F32) {
+        ggml_tensor * args[] = {x.tensor, positions.tensor, weights.rope_cos.tensor, weights.rope_sin.tensor};
+        ggml_tensor * y = ggml_custom_4d(g, GGML_TYPE_F32, dim, heads, n, 1, args, 4, rope_tables_op, GGML_N_TASKS_MAX,
+            nullptr);
+        return wrap(y, {1, n, heads, dim});
+    }
+    ggml_tensor * t = ggml_cont_3d(g, x.tensor, dim, heads, n);
+    ggml_tensor * swapped = ggml_mul_mat(g, weights.rope_swap.tensor, t);
+    ggml_tensor * c = ggml_reshape_3d(g, ggml_get_rows(g, weights.rope_cos.tensor, positions.tensor), dim, 1, n);
+    ggml_tensor * s = ggml_reshape_3d(g, ggml_get_rows(g, weights.rope_sin.tensor, positions.tensor), dim, 1, n);
+    ggml_tensor * y = ggml_add(g, ggml_mul(g, t, c), ggml_mul(g, swapped, s));
+    return wrap(ggml_reshape_4d(g, y, dim, heads, n, 1), {1, n, heads, dim});
+}
+
 struct LayerContext {
     int64_t frames = 0;        // frames of this stack (padded)
     int64_t valid_frames = 0;  // keys/values and averaged frames
@@ -125,7 +180,8 @@ TensorValue row_view(core::ModuleBuildContext & ctx, const TensorValue & x, int6
 }
 
 TensorValue build_layer(core::ModuleBuildContext & ctx, const TensorValue & x0, const std::vector<LayerContext> & rows,
-    const ZapformerStackConfig & c, const ZapformerLayerWeights & w, const ZapformerConfig & config) {
+    const ZapformerStackConfig & c, const ZapformerLayerWeights & w, const ZapformerConfig & config,
+    const ZapformerWeights & weights) {
     using namespace modules;
     const int64_t d = c.dim, heads = c.heads, qd = c.query_head_dim, vd = c.value_head_dim;
     const int64_t hidden = d * c.feedforward_multiple;
@@ -148,9 +204,8 @@ TensorValue build_layer(core::ModuleBuildContext & ctx, const TensorValue & x0, 
         offset += n;
         auto q = core::reshape_tensor(ctx, columns(ctx, qk, 0, heads * qd), TensorShape::from_dims({1, n, heads, qd}));
         auto k = core::reshape_tensor(ctx, columns(ctx, qk, heads * qd, heads * qd), TensorShape::from_dims({1, n, heads, qd}));
-        const RoPEModule rope({qd, GGML_ROPE_TYPE_NORMAL, config.rope_theta});
-        q = rope.build(ctx, q, lc.positions);
-        k = rope.build(ctx, k, lc.positions);
+        q = rope_from_tables(ctx, q, lc.positions, weights);
+        k = rope_from_tables(ctx, k, lc.positions, weights);
         v = core::reshape_tensor(ctx, v, TensorShape::from_dims({1, n, heads, vd}));
         if (lc.valid_frames < n) {
             k = first_frames_4d(ctx, k, lc.valid_frames);
@@ -230,6 +285,32 @@ int64_t ZapformerConfig::max_downsampling() const {
 
 int64_t ZapformerConfig::frontend_bins() const {
     return ((features - 1) / 2 - 1) / 2;
+}
+
+int64_t zapformer_rope_rows(const ZapformerConfig & config) {
+    return config.max_seq_len;
+}
+
+// RoPETable in modeling_gigaam: inv_freq = 1 / theta^(2i / dim), angles t * inv_freq, all in F32; the checkpoint stores
+// cos and sin of them as F16, which is what its forward pass uses. Rows [max_seq_len, dim]: cos table (c0, c0, c1, c1,
+// ...), sine table (-s0, s0, -s1, s1, ...), see rope_from_tables.
+std::vector<float> zapformer_rope_table(const ZapformerConfig & config, bool sine) {
+    const int64_t dim = config.stacks.at(0).query_head_dim, half = dim / 2, rows = zapformer_rope_rows(config);
+    std::vector<float> inv(static_cast<size_t>(half));
+    for (int64_t i = 0; i < half; ++i) {
+        inv[static_cast<size_t>(i)] =
+            1.0f / std::pow(config.rope_theta, static_cast<float>(2 * i) / static_cast<float>(dim));
+    }
+    std::vector<float> out(static_cast<size_t>(rows * dim));
+    for (int64_t t = 0; t < rows; ++t) {
+        for (int64_t i = 0; i < half; ++i) {
+            const float angle = static_cast<float>(t) * inv[static_cast<size_t>(i)];
+            const float value = ggml_fp16_to_fp32(ggml_fp32_to_fp16(sine ? std::sin(angle) : std::cos(angle)));
+            out[static_cast<size_t>(t * dim + 2 * i)] = sine ? -value : value;
+            out[static_cast<size_t>(t * dim + 2 * i + 1)] = value;
+        }
+    }
+    return out;
 }
 
 int64_t zapformer_encoder_frames(int64_t mel_frames) {
@@ -347,11 +428,15 @@ core::TensorValue build_zapformer_encoder(
             lc.positions = core::wrap_tensor(ggml_view_1d(ctx.ggml, inputs.positions.tensor, count, 0),
                 TensorShape::from_dims({count}), GGML_TYPE_I32);
             lc.valid = lc.valid_frames < count ? &inputs.valid : nullptr;
+            if (count > weights.rope_cos.shape.dims[0]) {
+                throw std::runtime_error("GigaAM Zapformer input is longer than the checkpoint's RoPE tables (max_seq_len " +
+                    std::to_string(weights.rope_cos.shape.dims[0]) + " frames); split it into chunks");
+            }
             rows.push_back(lc);
         }
         for (size_t i = 0; i < w.layers.size(); ++i) {
             const auto & layer = w.layers[i];
-            x = build_layer(ctx, x, rows, c, layer, config);
+            x = build_layer(ctx, x, rows, c, layer, config, weights);
             if (layer.film) {
                 x = condition(x, ds, [&](const auto & row, const auto & language) {
                     return apply_film(ctx, row, language, *layer.film);
@@ -408,7 +493,7 @@ ggml_tensor * rows(core::ModuleBuildContext & ctx, ggml_tensor * t, int64_t star
 
 TensorValue build_stream_layer(core::ModuleBuildContext & ctx, ZapformerStreamGraph & g, const TensorValue & x0,
     const ZapformerStreamStackInputs & in, int64_t cache_frames, const ZapformerStackConfig & c,
-    const ZapformerLayerWeights & w, const ZapformerConfig & config) {
+    const ZapformerLayerWeights & w, const ZapformerConfig & config, const ZapformerWeights & weights) {
     using namespace modules;
     const int64_t d = c.dim, heads = c.heads, qd = c.query_head_dim, vd = c.value_head_dim;
     const int64_t hidden = d * c.feedforward_multiple;
@@ -430,9 +515,8 @@ TensorValue build_stream_layer(core::ModuleBuildContext & ctx, ZapformerStreamGr
     auto k = core::reshape_tensor(ctx,
         wrap(extend_history(ctx, g, key_cache, columns(ctx, qk, heads * qd, heads * qd).tensor), {1, history, heads * qd}),
         TensorShape::from_dims({1, history, heads, qd}));
-    const RoPEModule rope({qd, GGML_ROPE_TYPE_NORMAL, config.rope_theta});
-    q = rope.build(ctx, q, in.query_positions);
-    k = rope.build(ctx, k, in.key_positions);
+    q = rope_from_tables(ctx, q, in.query_positions, weights);
+    k = rope_from_tables(ctx, k, in.key_positions, weights);
     auto vg = linear(ctx, x, w.vg, d, 3 * heads * vd);
     auto v_new = MulModule().build(ctx, columns(ctx, vg, 0, heads * vd),
         SigmoidModule().build(ctx, columns(ctx, vg, heads * vd, heads * vd)));
@@ -614,7 +698,7 @@ ZapformerStreamGraph build_zapformer_stream_encoder(
         x = ScaleBiasModule({w.input_scale, 0.0f}).build(ctx, h);
         for (size_t i = 0; i < w.layers.size(); ++i) {
             const auto & layer = w.layers[i];
-            x = build_stream_layer(ctx, g, x, g.stacks.back(), cache_frames, c, layer, config);
+            x = build_stream_layer(ctx, g, x, g.stacks.back(), cache_frames, c, layer, config, weights);
             if (layer.film) {
                 x = apply_film(ctx, x, g.language, *layer.film);
             }
