@@ -191,7 +191,7 @@ public:
             const double frame_samples = static_cast<double>(span.end_sample - span.start_sample) / decoded.encoder_frames;
             if (timestamps) {
                 append_words(decoded.ids, decoded.frames, decoded.ids.size(), static_cast<double>(span.start_sample),
-                    frame_samples, sample_ratio, result.word_timestamps, head_);
+                    frame_samples, sample_ratio, result.word_timestamps, head_, decoded.probs);
             }
             for (size_t i = 0; i < extra_heads_.size(); ++i) {
                 const auto & part = decoded.extra_heads.at(i);
@@ -200,7 +200,7 @@ public:
                 extra_texts[i] += extra;
                 if (timestamps) {
                     append_words(part.ids, part.frames, part.ids.size(), static_cast<double>(span.start_sample),
-                        frame_samples, sample_ratio, extra_words[i], extra_heads_[i]);
+                        frame_samples, sample_ratio, extra_words[i], extra_heads_[i], part.probs);
                 }
             }
         }
@@ -240,6 +240,7 @@ protected:
         stream_mel_.clear();
         stream_ids_.clear();
         stream_frames_.clear();
+        stream_probs_.clear();
         stream_chunk_ms_.clear();
         stream_committed_text_.clear();
         stream_committed_words_.clear();
@@ -412,6 +413,7 @@ private:
         stream_mel_.clear();
         stream_ids_.clear();
         stream_frames_.clear();
+        stream_probs_.clear();
         runtime::AsrStreamMetadata metadata;
         close_segment(metadata, text, stream_received_);
         publish_stream(false, std::move(metadata));
@@ -499,8 +501,11 @@ private:
                     result.extra_heads[i].ids.end());
                 stream_extra_[i].frames.insert(stream_extra_[i].frames.end(), result.extra_heads[i].frames.begin(),
                     result.extra_heads[i].frames.end());
+                stream_extra_[i].probs.insert(stream_extra_[i].probs.end(), result.extra_heads[i].probs.begin(),
+                    result.extra_heads[i].probs.end());
             }
             stream_frames_.insert(stream_frames_.end(), result.frames.begin(), result.frames.end());
+            stream_probs_.insert(stream_probs_.end(), result.probs.begin(), result.probs.end());
             offset += static_cast<size_t>(frames * mels);
             decoded = true;
         }
@@ -518,7 +523,8 @@ private:
                 const double frame = 4.0 * static_cast<double>(assets_->frontend->config().hop_length);
                 append_words(stream_extra_[i].ids, stream_extra_[i].frames, stream_extra_[i].ids.size(),
                     static_cast<double>(stream_segment_start_), frame,
-                    static_cast<double>(stream_source_rate_) / 16000.0, stream_extra_words_[i], extra_heads_[i]);
+                    static_cast<double>(stream_source_rate_) / 16000.0, stream_extra_words_[i], extra_heads_[i],
+                    stream_extra_[i].probs);
             }
             stream_extra_[i] = {};
         }
@@ -542,6 +548,7 @@ private:
                     item.emplace("word", json::Value::make_string(word.word));
                     item.emplace("start_sample", json::Value::make_number(static_cast<double>(word.span.start_sample)));
                     item.emplace("end_sample", json::Value::make_number(static_cast<double>(word.span.end_sample)));
+                    item.emplace("confidence", json::Value::make_number(word.confidence));
                     list.push_back(json::Value::make_object(std::move(item)));
                 }
                 head.emplace("words", json::Value::make_array(std::move(list)));
@@ -576,7 +583,8 @@ private:
         // One encoder frame = 4 hops of 10 ms (GigaAMStreaming: frame_shift_ms = 40).
         const double frame = 4.0 * static_cast<double>(assets_->frontend->config().hop_length);
         const double ratio = static_cast<double>(stream_source_rate_) / 16000.0;
-        append_words(stream_ids_, stream_frames_, count, static_cast<double>(stream_segment_start_), frame, ratio, out, head_);
+        append_words(stream_ids_, stream_frames_, count, static_cast<double>(stream_segment_start_), frame, ratio, out, head_,
+            stream_probs_);
     }
 
     // Partial results publish every word up to the start of the last one, which may still grow (as
@@ -609,9 +617,11 @@ private:
     }
 
     // Match upstream frames_to_words: token emission frames, not forced alignment.
+    // `probs` (when not empty) are the tokens' softmax probabilities; a word's confidence is their geometric mean.
     void append_words(const std::vector<int32_t> & ids, const std::vector<int64_t> & frames, size_t count,
         double start_sample, double frame_samples, double sample_ratio,
-        std::vector<runtime::WordTimestamp> & out, size_t head) const {
+        std::vector<runtime::WordTimestamp> & out, size_t head, const std::vector<float> & probs = {}) const {
+        const auto prob = [&](size_t i) { return i < probs.size() ? probs[i] : 0.0f; };
         if (token_timestamps_) {
             // timestamp_unit=token: one entry per token at its emission frame; "▁" (a word start) becomes a space.
             for (size_t i = 0; i < count; ++i) {
@@ -621,23 +631,29 @@ private:
                 }
                 out.push_back({{std::llround((start_sample + frames[i] * frame_samples) * sample_ratio),
                                 std::llround((start_sample + (frames[i] + 1) * frame_samples) * sample_ratio)},
-                               std::move(piece), 0.0f});
+                               std::move(piece), prob(i)});
             }
             return;
         }
         std::string word;
         bool has_word_tokens = false;
         int64_t first_frame = 0, last_frame = 0;
+        double log_prob = 0.0;
+        int tokens = 0;
         const auto commit_word = [&] {
             auto trimmed = io::trim_ascii_whitespace(word);
             if (!trimmed.empty()) {
+                const float confidence = probs.empty() || tokens == 0
+                    ? 0.0f : static_cast<float>(std::exp(log_prob / tokens));
                 out.push_back({{std::llround((start_sample + first_frame * frame_samples) * sample_ratio),
                                 std::llround((start_sample + (last_frame + 1) * frame_samples) * sample_ratio)},
                                std::move(trimmed),
-                               0.0f});
+                               confidence});
             }
             word.clear();
             has_word_tokens = false;
+            log_prob = 0.0;
+            tokens = 0;
         };
         for (size_t i = 0; i < count; ++i) {
             auto piece = piece_text(ids[i], head);
@@ -653,6 +669,10 @@ private:
             has_word_tokens = true;
             word += piece;
             last_frame = frames[i];
+            if (!probs.empty()) {
+                log_prob += std::log(std::max(prob(i), 1e-12f));
+                ++tokens;
+            }
         }
         commit_word();
     }
@@ -675,11 +695,13 @@ private:
                 time_major.data() + offset * mels, std::min(size, frames - offset), timestamps);
             out.ids.insert(out.ids.end(), part.ids.begin(), part.ids.end());
             out.frames.insert(out.frames.end(), part.frames.begin(), part.frames.end());
+            out.probs.insert(out.probs.end(), part.probs.begin(), part.probs.end());
             out.extra_heads.resize(part.extra_heads.size());
             for (size_t i = 0; i < part.extra_heads.size(); ++i) {
                 auto & dst = out.extra_heads[i];
                 dst.ids.insert(dst.ids.end(), part.extra_heads[i].ids.begin(), part.extra_heads[i].ids.end());
                 dst.frames.insert(dst.frames.end(), part.extra_heads[i].frames.begin(), part.extra_heads[i].frames.end());
+                dst.probs.insert(dst.probs.end(), part.extra_heads[i].probs.begin(), part.extra_heads[i].probs.end());
             }
             out.encoder_frames += part.encoder_frames;
             out.encoder_ms += part.encoder_ms;
@@ -728,6 +750,7 @@ private:
     std::vector<float> stream_samples_, stream_mel_, stream_vad_pending_;
     std::vector<int32_t> stream_ids_;
     std::vector<int64_t> stream_frames_;
+    std::vector<float> stream_probs_;
     std::vector<double> stream_chunk_ms_;
     std::string stream_committed_text_;
     std::vector<runtime::WordTimestamp> stream_committed_words_;
