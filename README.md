@@ -14,6 +14,8 @@ and TTS for a personal voice assistant.
   the GGUF and builds the encoder from framework modules. The fork no longer carries its own copy. GGUFs converted before
   #1440 do not load and must be re-converted with `tools/gguf/gigaam_asr_convert.py`; the ready GGUFs at
   [amx-community/GigaAM-v4-GGUF](https://huggingface.co/amx-community/GigaAM-v4-GGUF) are in the new format.
+- **GigaAM-v4 streaming** (160/320/640 ms chunks, `--mode streaming`) is ported here first; it is not upstream yet. See
+  [below](#gigaam-v4-streaming).
 - The upstream README follows below unchanged.
 
 ## What the fork adds
@@ -25,10 +27,50 @@ and TTS for a personal voice assistant.
 | RoPE memo | `GGML_ROPE_MEMO=1` | caches RoPE sin/cos rows that DiT models recompute in every layer and step |
 | AMX Conv1d for HiFT | `AUDIOCPP_HIFT_AMX=1` | stride-1 Conv1d of the HiFT vocoder on AMX-BF16 tiles, no im2col |
 | GigaAM RNN-T decoder threads | `GIGAAM_ASR_DECODER_THREADS=<n>` (default `min(4, threads)`) | tiny decoder graphs stop paying an OpenMP barrier on every core |
+| GigaAM-v4 streaming | `--mode streaming`, `--session-option gigaam_asr.future_context_ms=160\|320\|640` (default 640) | the checkpoint's own chunked mode: text appears while you speak; see [below](#gigaam-v4-streaming) |
 | Plain Whisper | family `crisperwhisper` with an `openai/whisper-*` checkpoint | runs plain Whisper (e.g. large-v3-turbo) without CrisperWhisper mode tokens |
 | Whisper language detection | `language=auto` (now the default) or no language | one decoder step on the first 30 s picks the language (as `detect_language` in openai/whisper); it is returned in the transcription JSON |
 | Whisper encoder speed | on by default (`crisperwhisper.encoder_attention=flash`, `encoder_gelu=approx_erf`; `explicit` / `exact` for the reference path) | flash attention in the encoder (AMX-BF16 tiles with `GGML_FA_AMX=1`) and a vectorized erf GELU; the cross-attention value cache is kept transposed. Whisper large-v3-turbo q8_0 on 16 threads: 6 s phrase 2.56 s → 1.19 s, 50 min 341 s → 176 s; 0.7 % of words change vs the reference path |
 | Whisper on long recordings | on by default (`audio_chunk_mode=auto`) | each window starts at the last kept word, and speech the decoder jumped over is decoded again; see [below](#whisper-on-long-recordings) |
+
+## GigaAM-v4 streaming
+
+GigaAM-v4 is trained for both full context and chunked streaming (`GigaAMStreaming` in its `modeling_gigaam.py`). The fork
+runs that mode on the CPU: the audio is cut into encoder chunks of 160, 320 or 640 ms, attention sees its own chunk plus
+1.28 s of history, the convolutions see nothing past the chunk, and each chunk is recognized as soon as its audio has
+arrived. Every cache (frontend convolutions, per-layer keys, values and convolution history) lives in the graph, so a
+stream costs one small graph per chunk.
+
+```bash
+AUDIOCPP_AMX_STORES=gigaam_asr.weights audiocpp_cli --task asr --family gigaam_asr --mode streaming \
+  --model gigaam-v4-rnnt-q8_0.gguf --session-option gigaam_asr.future_context_ms=160 \
+  --backend cpu --threads 4 --audio speech.wav   # --audio - reads live 16 kHz PCM from stdin
+```
+
+- **Parity.** With the F16 GGUF the text is byte-identical to PyTorch `GigaAMStreaming` (float32) at all three chunk sizes
+  and both heads on 8 recordings (Russian and English, 2 s to 5 min), and stays the same for packets of 7 ms to 60 s. On an
+  AVX2-only CPU (Ryzen 9 5950X) 47 of the 48 texts are byte-identical; the 48th (5 min, 640 ms, e2e) drops one «и».
+  Q8_0 changes 0.3–1.6 % of the words of the 5 min recording.
+- **Streaming vs full context** (same model, 5 min Russian talk): 4–6 % of the words differ, mostly endings and short words.
+- **Numbers** (Xeon Gold 5412U, 45 s of speech, time per chunk = audio in → text out, median):
+
+| chunk | threads | F16 | Q8_0 | Q8_0 + AMX | real-time factor, Q8_0 + AMX |
+|---|---|---|---|---|---|
+| 160 ms | 1 | 47 ms | 33 ms | 26 ms | 0.16 |
+| 160 ms | 4 | 15 ms | 13 ms | 9 ms | 0.06 |
+| 320 ms | 1 | 62 ms | 50 ms | 32 ms | 0.10 |
+| 320 ms | 4 | 19 ms | 15 ms | 11 ms | 0.04 |
+| 640 ms | 1 | 91 ms | 84 ms | 40 ms | 0.06 |
+| 640 ms | 4 | 28 ms | 25 ms | 14 ms | 0.02 |
+
+- One vCPU limited to 1 GB (cgroup quota, one core): Q8_0 + AMX keeps up with 160 ms chunks with 5× headroom (p99 29 ms per
+  160 ms), peak RSS 0.31 GB (F16: 0.49 GB, p99 63 ms). Full-context decoding of the same 45 s on one thread takes 2.6 s
+  (RTF 0.06), so 640 ms streaming costs about the same as offline and 160 ms about 2.7×.
+- **Latency.** From the end of a phrase to its complete text, without an explicit end of stream: about 0.25 s with 160 ms
+  chunks, 0.25–0.4 s with 320 ms and 0.9–1.05 s with 640 ms (the model emits the last syllable one chunk later, as in
+  PyTorch). Ending the stream at a VAD-detected pause gives the rest at once (one partial chunk, 9–15 ms on 4 threads).
+- For scale, T-one (t-tech streaming CTC for Russian, 71M, 300 ms chunks, onnxruntime, greedy decoding) on the same
+  machine: 30 ms per chunk on one thread (RTF 0.10), 0.7–0.9 s from the end of a phrase to its text, 0.57 GB RSS.
 
 ## Whisper on long recordings
 
