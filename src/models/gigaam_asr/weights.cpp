@@ -36,6 +36,12 @@ void load_zapformer_weights(GigaAMWeights & out, const GigaAMAssets & assets, co
     w.convnext_pointwise1 = conv2d(fe + ".convnext.pointwise_conv1", 3 * c3, c3, 1);
     w.convnext_pointwise2 = conv2d(fe + ".convnext.pointwise_conv2", c3, 3 * c3, 1);
     w.out = linear(fe + ".out");
+    const int64_t rope_dim = z.stacks.at(0).query_head_dim, rows = zapformer_rope_rows(z);
+    w.rope_cos = store.make_f32(core::TensorShape::from_dims({rows, rope_dim}), zapformer_rope_table(z, false));
+    w.rope_sin = store.make_f32(core::TensorShape::from_dims({rows, rope_dim}), zapformer_rope_table(z, true));
+    std::vector<float> swap(static_cast<size_t>(rope_dim * rope_dim), 0.0f);
+    for (int64_t i = 0; i < rope_dim; ++i) swap[static_cast<size_t>(i * rope_dim + (i ^ 1))] = 1.0f;
+    w.rope_swap = store.make_f32(core::TensorShape::from_dims({rope_dim, rope_dim}), std::move(swap));
     int64_t layer_index = 0;
     for (size_t s = 0; s < z.stacks.size(); ++s) {
         const auto & c = z.stacks[s];

@@ -75,7 +75,7 @@ def convert_zapformer(args, cfg):
     tensors = {}
     for name, value in state.items():
         name = name.removeprefix("model.")
-        if ".rope_bank." in name:
+        if ".rope_bank." in name:  # the runtime builds the same tables (F16 values) at load time
             continue
         if value.ndim == 0:
             value = value.reshape(1)
