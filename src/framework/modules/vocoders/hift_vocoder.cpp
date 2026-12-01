@@ -140,7 +140,7 @@ Conv1dWeights load_conv1d(
         conv.bias = source.require_f32(tensor_name(config, prefix + ".bias"), {out_channels});
         conv.bias_tensor = store.make_from_f32(core::TensorShape::from_dims({out_channels}), assets::TensorStorageType::F32, conv.bias);
     }
-    if (conv1d_amx::enabled() && stride == 1 && out_channels % 16 == 0 && kernel > 1) {
+    if (store.backend_type() == core::BackendType::Cpu && conv1d_amx::enabled() && stride == 1 && out_channels % 16 == 0 && kernel > 1) {
         const auto packed = conv1d_amx::pack_weight(conv.weight, out_channels, in_channels, kernel);
         conv.amx_params = std::make_shared<Conv1dWeights::AmxParams>();
         conv.amx_params->kernel = kernel;

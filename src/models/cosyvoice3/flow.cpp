@@ -1,5 +1,6 @@
 #include "engine/models/cosyvoice3/flow.h"
 
+#include "engine/framework/core/amx.h"
 #include "engine/framework/core/backend.h"
 #include "engine/framework/core/backend_weight_store.h"
 #include "engine/framework/debug/profiler.h"
@@ -21,7 +22,6 @@
 #include <ggml.h>
 
 #include <algorithm>
-#include <cstdlib>
 #include <chrono>
 #include <cmath>
 #include <memory>
@@ -134,7 +134,7 @@ std::shared_ptr<CosyDiTFlowWeights> load_flow_weights(
 }
 
 modules::DitRuntimeConfig dit_config(const CosyVoice3Config & c, assets::TensorStorageType storage,
-    size_t graph_bytes, size_t weight_bytes) {
+    size_t graph_bytes, size_t weight_bytes, core::BackendType backend_type) {
     modules::DitRuntimeConfig out;
     out.label = "cosyvoice3.flow.dit";
     out.weight_type = storage; out.weight_metadata_bytes = weight_bytes;
@@ -149,9 +149,10 @@ modules::DitRuntimeConfig dit_config(const CosyVoice3Config & c, assets::TensorS
     m.position_kernel = kConvPosKernel; m.position_groups = kConvPosGroups;
     m.self_attention = {c.flow_heads, c.flow_heads, c.flow_head_dim, modules::DitQKNorm::None, 1e-6f,
         {c.flow_head_dim, GGML_ROPE_TYPE_NORMAL, 10000.f}};
-    // fork patch: with GGML_FA_AMX=1 the DiT attention asks for default precision, which lets ggml's CPU flash
-    // attention run its GEMMs in bf16 on AMX (see ggml-cpu/fa-amx.h); the AR decoder keeps F32 and stays exact
-    if (const char * fa_amx = std::getenv("GGML_FA_AMX"); fa_amx != nullptr && std::atoi(fa_amx) != 0) {
+    // fork patch: where ggml's CPU flash attention runs its GEMMs in bf16 on AMX (ggml-cpu/fa-amx.h: on by default with
+    // AMX-BF16, GGML_FA_AMX=0 turns it off), the DiT attention asks for default precision so that it takes that path;
+    // other backends and CPUs keep F32, and the AR decoder keeps F32 everywhere
+    if (backend_type == core::BackendType::Cpu && core::amx::flash_attention_enabled()) {
         m.self_attention.precision = GGML_PREC_DEFAULT;
     }
     return out;
@@ -370,7 +371,7 @@ public:
               weight_context_bytes,
               storage_type)),
           condition_(execution_, weights_, assets_->config, graph_arena_bytes),
-          dit_(execution_, *assets_->flow_weights, dit_config(assets_->config, storage_type, graph_arena_bytes, weight_context_bytes), dit_weight_names()),
+          dit_(execution_, *assets_->flow_weights, dit_config(assets_->config, storage_type, graph_arena_bytes, weight_context_bytes, execution_.backend_type()), dit_weight_names()),
           graph_arena_bytes_(graph_arena_bytes) {
         if (assets_ == nullptr) {
             throw std::runtime_error("CosyVoice3 flow runtime requires assets");

@@ -56,7 +56,7 @@ core::TensorValue whisper_attention(
     auto k_heads = permute(ctx, k, {0, 2, 1, 3});
     auto v_heads = permute(ctx, v, {0, 2, 1, 3});
     if (flash) {
-        // Default precision lets the CPU tiled kernel take its AMX-BF16 path when GGML_FA_AMX=1; otherwise it
+        // Default precision lets the CPU tiled kernel take its AMX-BF16 path on CPUs with AMX (GGML_FA_AMX=0 turns it off); otherwise it
         // accumulates in F32 like the explicit path below.
         auto context = ScaledDotProductAttentionModule({head_dim, ScaledDotProductAttentionLowering::FlashPreserveViews,
             GGML_PREC_DEFAULT}).build(ctx, q_heads, k_heads, v_heads);
