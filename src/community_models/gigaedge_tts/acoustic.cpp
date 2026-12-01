@@ -740,11 +740,18 @@ struct GigaEdgeAcoustic::State {
                 auto * y = direct(in_layer)
                                ? direct_conv(g, h, state, in_layer, static_cast<int>(kFlowStateFrames))
                                : conv_tc(g, ggml_concat(g, state, h, 0), in_layer, 0, static_cast<int>(kFlowStateFrames));
-                y = ggml_add(g, y, ggml_view_2d(g, cond, 1, 2 * kChannels, cond->nb[1],
-                                                 static_cast<size_t>(layer) * 2 * kChannels * cond->nb[1]));
-                auto * t = ggml_tanh(g, ggml_view_2d(g, y, W, kChannels, y->nb[1], 0));
-                auto * s = ggml_sigmoid(g, ggml_view_2d(g, y, W, kChannels, y->nb[1], kChannels * y->nb[1]));
-                auto * acts = ggml_mul(g, t, s);
+                ggml_tensor * acts = nullptr;
+                if (direct(in_layer)) {
+                    acts = modules::conv1d_direct::gate_tanh_sigmoid(
+                        g, y, ggml_view_1d(g, cond, 2 * kChannels,
+                                           static_cast<size_t>(layer) * 2 * kChannels * cond->nb[1]));
+                } else {
+                    y = ggml_add(g, y, ggml_view_2d(g, cond, 1, 2 * kChannels, cond->nb[1],
+                                                     static_cast<size_t>(layer) * 2 * kChannels * cond->nb[1]));
+                    auto * t = ggml_tanh(g, ggml_view_2d(g, y, W, kChannels, y->nb[1], 0));
+                    auto * s = ggml_sigmoid(g, ggml_view_2d(g, y, W, kChannels, y->nb[1], kChannels * y->nb[1]));
+                    acts = ggml_mul(g, t, s);
+                }
                 const auto res_skip = prefix + ".enc.res_skip_layers." + l;
                 auto * rs = direct(res_skip) ? direct_conv(g, acts, nullptr, res_skip, 0) : conv_tc(g, acts, res_skip, 0, 0);
                 if (layer + 1 < kFlowLayers) {
