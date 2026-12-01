@@ -4,7 +4,8 @@
 // The upstream tile loop does Q*K^T and softmax(KQ)*V with an F32 SIMD GEMM and repacks the K/V tile for every
 // Q tile. Here Q (pre-scaled), K, softmax(KQ) and V go to bf16 and both products run on AMX tiles with F32
 // accumulation; K and V are packed into the AMX VNNI layout once per head and reused by all Q tiles of that head.
-// Opt-in: GGML_FA_AMX=1. Needs DK and DV divisible by 32.
+// On by default where the CPU has AMX-BF16 (CPUID and the kernel's tile permission, checked at run time; the same
+// check as engine/framework/core/amx.h); GGML_FA_AMX=0 or AUDIOCPP_AMX=0 turns it off. Needs DK and DV divisible by 32.
 //
 // Tile registers: only tmm4..tmm7, configured 16 rows x 64 bytes, exactly as ggml_tile_config_init() in
 // amx/mmq.cpp configures them, so this code and the AMX matmul can share a thread's tile config in any order.
@@ -12,6 +13,7 @@
 #if defined(__AMX_TILE__) && defined(__AMX_BF16__) && defined(__AVX512BF16__) && defined(__linux__)
 #define GGML_FA_AMX 1
 
+#include <cpuid.h>
 #include <immintrin.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -25,10 +27,31 @@ namespace fa_amx {
 constexpr int QT = 64;  // GGML_FA_TILE_Q
 constexpr int KT = 64;  // GGML_FA_TILE_KV
 
+// unset -> default; "", "0", "off", "false", "no", "none" -> off; anything else -> on
+inline bool switched_off(const char * name) {
+    const char * e = std::getenv(name);
+    if (e == nullptr) {
+        return false;
+    }
+    for (const char * off : {"", "0", "off", "false", "no", "none", "OFF", "FALSE", "NO", "NONE"}) {
+        if (std::strcmp(e, off) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 inline bool enabled() {
     static const bool on = [] {
-        const char * e = std::getenv("GGML_FA_AMX");
-        if (e == nullptr || std::atoi(e) == 0) {
+        if (switched_off("GGML_FA_AMX") || switched_off("AUDIOCPP_AMX")) {
+            return false;
+        }
+        // AMX-BF16 and AMX-TILE (leaf 7 EDX bits 22, 24) and AVX512-BF16 (leaf 7.1 EAX bit 5)
+        unsigned a = 0, b = 0, c = 0, d = 0;
+        if (!__get_cpuid_count(7, 0, &a, &b, &c, &d) || !((d >> 22) & 1) || !((d >> 24) & 1)) {
+            return false;
+        }
+        if (!__get_cpuid_count(7, 1, &a, &b, &c, &d) || !((a >> 5) & 1)) {
             return false;
         }
         // ARCH_REQ_XCOMP_PERM for XFEATURE_XTILEDATA (also requested by the AMX buffer type; idempotent)

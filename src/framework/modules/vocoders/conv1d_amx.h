@@ -10,8 +10,11 @@
 // Wp[OC][k][ICp] bf16. C tiles are 16 output channels x 16 time steps and land directly in ggml's [OC][T] layout.
 //
 // Two ggml custom ops: prepare (x -> xp) and conv (xp, Wp -> y); the graph puts the thread barrier between them.
-// Opt-in: AUDIOCPP_HIFT_AMX=1, used only when the CPU has AMX-BF16 and the convolution has stride 1 and OC % 16 == 0.
+// On by default where the CPU has AMX-BF16 (AUDIOCPP_HIFT_AMX=0 turns it off), on the CPU backend, for convolutions with
+// stride 1 and OC % 16 == 0.
 // Tile registers tmm4..tmm7 configured 16 x 64 bytes, as ggml's AMX code does, so the configs never conflict.
+
+#include "engine/framework/core/amx.h"
 
 #include <ggml.h>
 
@@ -22,10 +25,7 @@
 #include <vector>
 
 #if defined(__x86_64__) && defined(__linux__) && defined(__GNUC__)
-#include <cpuid.h>
 #include <immintrin.h>
-#include <sys/syscall.h>
-#include <unistd.h>
 #define AUDIOCPP_CONV1D_AMX 1
 #endif
 
@@ -64,21 +64,9 @@ struct conv_params {
 
 #ifdef AUDIOCPP_CONV1D_AMX
 
+// On by default where the CPU has AMX-BF16 (core/amx.h); AUDIOCPP_HIFT_AMX=0 or AUDIOCPP_AMX=0 turns it off.
 inline bool enabled() {
-    static const bool on = [] {
-        const char * e = std::getenv("AUDIOCPP_HIFT_AMX");
-        if (e == nullptr || std::atoi(e) == 0) {
-            return false;
-        }
-        unsigned a = 0, b = 0, c = 0, d = 0;
-        if (!__get_cpuid_count(7, 0, &a, &b, &c, &d)) {
-            return false;
-        }
-        const bool amx_bf16 = (d >> 22) & 1, amx_tile = (d >> 24) & 1;
-        const bool avx512_bf16 = __get_cpuid_count(7, 1, &a, &b, &c, &d) && ((a >> 5) & 1);
-        // ARCH_REQ_XCOMP_PERM for XFEATURE_XTILEDATA
-        return amx_bf16 && amx_tile && avx512_bf16 && syscall(SYS_arch_prctl, 0x1023, 18) == 0;
-    }();
+    static const bool on = core::amx::env_switch("AUDIOCPP_HIFT_AMX") != core::amx::Switch::Off && core::amx::bf16_available();
     return on;
 }
 

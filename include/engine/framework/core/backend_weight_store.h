@@ -3,6 +3,7 @@
 #include "engine/framework/assets/tensor_source.h"
 #include "engine/framework/core/backend.h"
 #include "engine/framework/core/load_progress.h"
+#include "engine/framework/core/amx.h"
 #include "engine/framework/core/module.h"
 #include "engine/framework/debug/trace.h"
 
@@ -58,6 +59,8 @@ public:
             throw std::runtime_error("failed to initialize " + name_ + " weight context");
         }
     }
+
+    BackendType backend_type() const { return backend_type_; }  // fork patch: AMX paths are CPU-only
 
     BackendWeightStore(const BackendWeightStore &) = delete;
     BackendWeightStore & operator=(const BackendWeightStore &) = delete;
@@ -333,17 +336,28 @@ private:
         }
     }
 
-    // AMX (fork patch): with AUDIOCPP_AMX_STORES set to a comma list of store names (or "all"), Q8_0 matrices of those
-    // stores go to ggml's AMX extra buffer type, so their MUL_MATs run on AMX-INT8 tiles (same Q8_0 activation
-    // quantization as the default AVX512-VNNI path). ggml uses AMX only for weights in that buffer; without the
-    // variable nothing changes. Only 2-D Q8_0 tensors with both dims divisible by 32 qualify (TILE_K and 2*TILE_N);
-    // such weights must be consumed by MUL_MAT only: the buffer repacks them and has no get_tensor.
+    // AMX (fork patch): Q8_0 matrices of the chosen stores go to ggml's AMX extra buffer type, so their MUL_MATs run on
+    // AMX-INT8 tiles (same Q8_0 activation quantization as the default AVX512-VNNI path). ggml uses AMX only for weights
+    // in that buffer. Only 2-D Q8_0 tensors with both dims divisible by 32 qualify (TILE_K and 2*TILE_N); such weights
+    // must be consumed by MUL_MAT only: the buffer repacks them and has no get_tensor.
+    // Which stores: AUDIOCPP_AMX_STORES=<store>[,<store>...] or "all" names them (as before); "0" or "none" turns the
+    // buffer off; unset means the default stores below, where the CPU has AMX-INT8 (core/amx.h). AUDIOCPP_AMX=0 turns
+    // it off as well. The defaults are the weights measured to gain: the encoders and decoders of GigaAM and Whisper,
+    // and the CosyVoice3 flow DiT (its autoregressive decoder and speech tokenizer run one token at a time and do not).
+    static constexpr const char * kAmxDefaultStores = ",gigaam_asr.weights,crisperwhisper.weights,cosyvoice3.flow.dit.weights,";
+
     bool amx_enabled_for_store() const {
-        const char * env = std::getenv("AUDIOCPP_AMX_STORES");
-        if (env == nullptr || backend_type_ != BackendType::Cpu) {
+        if (backend_type_ != BackendType::Cpu || amx::switched_off()) {
             return false;
         }
-        const std::string list = std::string(",") + env + ",";
+        const amx::Switch sw = amx::env_switch("AUDIOCPP_AMX_STORES");
+        if (sw == amx::Switch::Off) {
+            return false;
+        }
+        if (sw == amx::Switch::Default) {
+            return amx::int8_available() && std::string_view(kAmxDefaultStores).find("," + name_ + ",") != std::string_view::npos;
+        }
+        const std::string list = std::string(",") + std::getenv("AUDIOCPP_AMX_STORES") + ",";
         return list == ",all," || list.find("," + name_ + ",") != std::string::npos;
     }
 
@@ -364,6 +378,16 @@ private:
         return nullptr;
     }
 
+    // The [amx] line goes to the engine log when one is set up (--log, a log file, a C API callback), else to stderr;
+    // the text is the same either way.
+    static void amx_note(const std::string & line) {
+        if (debug::log_enabled()) {
+            debug::log_message(debug::LogLevel::Info, line);
+        } else {
+            std::fprintf(stderr, "%s\n", line.c_str());
+        }
+    }
+
     static bool amx_eligible(const ggml_tensor * t) {
         return t->type == GGML_TYPE_Q8_0 && ggml_n_dims(t) == 2 && t->ne[0] % 32 == 0 && t->ne[1] % 32 == 0;
     }
@@ -374,7 +398,10 @@ private:
         }
         ggml_backend_buffer_type_t buft = amx_buffer_type();
         if (buft == nullptr) {
-            std::fprintf(stderr, "[amx] %s: AMX buffer type not available, using the default buffer\n", name_.c_str());
+            // a build of ggml-cpu without AMX kernels; said only when the store was named explicitly
+            if (amx::env_switch("AUDIOCPP_AMX_STORES") == amx::Switch::On) {
+                amx_note("[amx] " + name_ + ": AMX buffer type not available, using the default buffer");
+            }
             return;
         }
         const size_t align = ggml_backend_buft_get_alignment(buft);
@@ -402,7 +429,10 @@ private:
                 }
             }
         }
-        std::fprintf(stderr, "[amx] %s: %d Q8_0 tensors, %.1f MiB in the AMX buffer\n", name_.c_str(), count, total / 1048576.0);
+        char line[256];
+        std::snprintf(line, sizeof(line), "[amx] %s: %d Q8_0 tensors, %.1f MiB in the AMX buffer", name_.c_str(), count,
+                      total / 1048576.0);
+        amx_note(line);
     }
 
     bool all_tensors_allocated() const {
