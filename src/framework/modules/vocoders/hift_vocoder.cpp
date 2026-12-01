@@ -152,6 +152,12 @@ Conv1dWeights load_conv1d(
             packed.data(),
             packed.size() * sizeof(uint16_t));
     }
+    if (!conv.amx_params && stride == 1 && conv.weight_tensor.type == GGML_TYPE_F32 && conv1d_direct::enabled()) {
+        auto packed = conv1d_direct::pack_weight(conv.weight.data(), out_channels, in_channels, kernel);
+        const auto count = static_cast<int64_t>(packed.size());
+        conv.direct_weight_tensor = store.make_f32(core::TensorShape::from_dims({count}), std::move(packed));
+        conv.direct_params = std::make_shared<conv1d_direct::Params>();
+    }
     return conv;
 }
 
@@ -373,6 +379,27 @@ ggml_tensor * conv1d(
             y = ggml_add(ctx, y, weight_2d(ctx, conv.bias_tensor, 1, conv.out_channels, name + ".bias"));
         }
         return named(y, name.c_str());
+    }
+
+    // The F0 predictor stays on ggml_conv_1d: its output is integrated into the phase of the sine source, so even
+    // a different summation order drifts the waveform (not the spectrum) over a long utterance. It is cheap.
+    if (conv.direct_params && name.rfind("f0.", 0) != 0) {
+        // pads, state-free: the same padding as below, read from the gathered tile instead of a pad node
+        auto & p = *conv.direct_params;
+        p.in_channels = conv.in_channels;
+        p.out_channels = conv.out_channels;
+        p.kernel = conv.kernel;
+        p.dilation = conv.dilation;
+        const bool asymmetric = conv.pad_left != 0 || conv.pad_right != 0;
+        p.pad_left = asymmetric ? conv.pad_left : conv.padding;
+        p.pad_right = asymmetric ? conv.pad_right : conv.padding;
+        ggml_tensor * input = contiguous_if_needed(ctx, x);
+        if (input->ne[2] * input->ne[3] == 1) {
+            input = ggml_reshape_2d(ctx, input, input->ne[0], input->ne[1]);
+            ggml_tensor * y = conv1d_direct::conv(ctx, input, nullptr, conv.direct_weight_tensor.tensor,
+                                                  conv.use_bias ? conv.bias_tensor.tensor : nullptr, nullptr, &p);
+            return named(y, name.c_str());
+        }
     }
 
     ggml_tensor * input = contiguous_if_needed(ctx, x);
