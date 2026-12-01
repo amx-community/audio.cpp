@@ -99,14 +99,54 @@ TensorValue first_frames_4d(core::ModuleBuildContext & ctx, const TensorValue & 
     return wrap(view, {1, count, x.shape.dims[2], x.shape.dims[3]});
 }
 
+// rope_from_tables on the CPU as one node: y = t * C + swap(t) * S with t * C and swap(t) * S rounded to F32 before the
+// sum, as the separate mul and add nodes do, so the result is the same bit for bit. The ggml form is 7 nodes per query
+// and key (cont, a mul_mat with the permutation, 2 get_rows, 2 mul, add) and cost the encoder about 10 % against
+// upstream's ggml_rope.
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("fp-contract=off")))
+#endif
+void rope_tables_op(ggml_tensor * dst, int ith, int nth, void *) {
+    const ggml_tensor * x = dst->src[0];
+    const ggml_tensor * pos = dst->src[1];
+    const ggml_tensor * cos_table = dst->src[2];
+    const ggml_tensor * sin_table = dst->src[3];
+    const int64_t dim = dst->ne[0], heads = dst->ne[1], n = dst->ne[2];
+    const int64_t rows = heads * n, per = (rows + nth - 1) / nth;
+    const int64_t r0 = per * ith, r1 = std::min(rows, r0 + per);
+    for (int64_t r = r0; r < r1; ++r) {
+        const int64_t h = r % heads, i = r / heads;
+        const int32_t p = *reinterpret_cast<const int32_t *>(static_cast<const char *>(pos->data) + i * pos->nb[0]);
+        GGML_ASSERT(p >= 0 && p < cos_table->ne[1]);
+        const auto * c = reinterpret_cast<const float *>(static_cast<const char *>(cos_table->data) + p * cos_table->nb[1]);
+        const auto * s = reinterpret_cast<const float *>(static_cast<const char *>(sin_table->data) + p * sin_table->nb[1]);
+        const char * xr = static_cast<const char *>(x->data) + h * x->nb[1] + i * x->nb[2];
+        auto * y = reinterpret_cast<float *>(static_cast<char *>(dst->data) + h * dst->nb[1] + i * dst->nb[2]);
+        for (int64_t j = 0; j < dim; ++j) {
+            const float t = *reinterpret_cast<const float *>(xr + j * x->nb[0]);
+            const float u = *reinterpret_cast<const float *>(xr + (j ^ 1) * x->nb[0]);
+            const float a = t * c[j];
+            const float b = u * s[j];
+            y[j] = a + b;
+        }
+    }
+}
+
 // RoPE with the checkpoint's tables (apply_rope in modeling_gigaam): y[2i] = x[2i] cos - x[2i+1] sin and
 // y[2i+1] = x[2i+1] cos + x[2i] sin, written as y = x * C + swap(x) * S with rows of C = (c0, c0, c1, c1, ...) and
 // S = (-s0, s0, -s1, s1, ...) gathered at `positions`; swap(x) exchanges the two elements of each pair (a permutation
 // matrix, exact in F32). x is [1, n, heads, head_dim].
+// On the CPU one custom node (rope_tables_op); other backends get the same math from ggml ops.
 TensorValue rope_from_tables(core::ModuleBuildContext & ctx, const TensorValue & x, const TensorValue & positions,
     const ZapformerWeights & weights) {
     ggml_context * g = ctx.ggml;
     const int64_t n = x.shape.dims[1], heads = x.shape.dims[2], dim = x.shape.dims[3];
+    if (ctx.backend_type == core::BackendType::Cpu && x.tensor->type == GGML_TYPE_F32) {
+        ggml_tensor * args[] = {x.tensor, positions.tensor, weights.rope_cos.tensor, weights.rope_sin.tensor};
+        ggml_tensor * y = ggml_custom_4d(g, GGML_TYPE_F32, dim, heads, n, 1, args, 4, rope_tables_op, GGML_N_TASKS_MAX,
+            nullptr);
+        return wrap(y, {1, n, heads, dim});
+    }
     ggml_tensor * t = ggml_cont_3d(g, x.tensor, dim, heads, n);
     ggml_tensor * swapped = ggml_mul_mat(g, weights.rope_swap.tensor, t);
     ggml_tensor * c = ggml_reshape_3d(g, ggml_get_rows(g, weights.rope_cos.tensor, positions.tensor), dim, 1, n);
