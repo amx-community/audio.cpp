@@ -11,10 +11,6 @@
 
 #include <ggml-alloc.h>
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-#include <cpuid.h>
-#endif
-
 #include <algorithm>
 #include <functional>
 #include <cmath>
@@ -266,25 +262,13 @@ struct GigaAMRuntime::Impl {
     }
     std::vector<int32_t> ctc_previous;  // per head: session's head first, then extra heads
 
-    // Intel AMX (AMX-TILE and AMX-INT8 in CPUID leaf 7), read at run time: the CPUs the decoder limit was measured on.
-    static bool cpu_has_amx() {
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-        unsigned a = 0, b = 0, c = 0, d = 0;
-        return __get_cpuid_count(7, 0, &a, &b, &c, &d) && ((d >> 24) & 1) && ((d >> 25) & 1);
-#else
-        return false;
-#endif
-    }
-
-    // RNN-T decoder: thousands of tiny predictor/joint graphs. On a Xeon with AMX each of them pays an OpenMP barrier
-    // on every core, and min(4, threads) is faster there. On other CPUs it is not: on an AVX2 Ryzen the small teams
-    // made the whole decode slower (the full team of the frontend and the encoder sleeps between them and has to wake
-    // up again), so they keep the session's thread count, as upstream. The CPU plan captures the thread count at
-    // creation, so the decoder plans are built on the chosen count and the session count is restored for the encoder.
-    // GIGAAM_ASR_DECODER_THREADS overrides on any CPU (0 = the session's count).
+    // RNN-T decoder: thousands of tiny predictor/joint graphs. The CPU plan captures the thread count at creation, so the
+    // decoder plans are built on decoder_threads() and the session count is restored for the encoder. By default the
+    // decoder keeps the session's thread count, as upstream; GIGAAM_ASR_DECODER_THREADS=<n> builds its plans on n threads
+    // (0 = the session's count).
     int decoder_threads() const {
         const int session = std::max(1, execution.config().threads);
-        int threads = cpu_has_amx() ? std::min(4, session) : session;
+        int threads = session;
         if (const char * env = std::getenv("GIGAAM_ASR_DECODER_THREADS")) {
             const int value = std::atoi(env);
             threads = value > 0 ? std::min(value, session) : session;
