@@ -9,7 +9,6 @@
 
 #include <ggml-alloc.h>
 #include <ggml-backend.h>
-#include <ggml-cpu.h>
 #include <ggml.h>
 
 #include <algorithm>
@@ -302,13 +301,15 @@ private:
     }
 
     static ggml_backend_buffer_type_t amx_buffer_type() {
-        ggml_backend_reg_t reg = ggml_backend_cpu_reg();
-        auto get_extra = reinterpret_cast<ggml_backend_dev_get_extra_bufts_t>(
+        // through the device registry, not ggml_backend_cpu_reg(): with GGML_BACKEND_DL the CPU backend is a loaded module
+        ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        ggml_backend_reg_t reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        auto get_extra = reg == nullptr ? nullptr : reinterpret_cast<ggml_backend_dev_get_extra_bufts_t>(
             ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_extra_bufts"));
         if (get_extra == nullptr) {
             return nullptr;
         }
-        for (ggml_backend_buffer_type_t * buft = get_extra(ggml_backend_reg_dev_get(reg, 0)); buft != nullptr && *buft != nullptr; ++buft) {
+        for (ggml_backend_buffer_type_t * buft = get_extra(dev); buft != nullptr && *buft != nullptr; ++buft) {
             if (std::string_view(ggml_backend_buft_name(*buft)) == "AMX") {
                 return *buft;
             }
