@@ -184,9 +184,12 @@ near the top, with the FLOPs of the model far below what the cores can do. A qui
 `ggml_conv_1d`, is `IC × kernel` a multiple of 16 and the output length a multiple of 4? If not, it runs on
 `ggml_vec_dot_f32`.
 
-The same shapes occur in the other vocoders of the framework (`hift_vocoder` of CosyVoice3, `hifigan_vocoder`,
-`bigvgan_vocoder`, `vocos_vocoder`), which still use `ggml_conv_1d`; moving them to `conv1d_direct` is left to separate
-changes, each with its own audio checks.
+The same shapes occur in the other vocoders of the framework. The HiFT vocoder of CosyVoice3 uses `conv1d_direct` for
+its stride-1 F32 convolutions (vocoder ×4.3 on 4 threads and ×7.6 on 16 without AMX, the waveform within relative L2
+5e-5), except its F0 predictor, whose output is integrated into the phase of the sine source, so a different summation
+order drifts the waveform over a long utterance. It has no session option of its own: `AUDIOCPP_CONV1D_DIRECT`
+(`auto` when unset, `off` or `0`, `scalar`, `avx2`, `avx512`) is resolved against the session's backend the same way.
+`hifigan_vocoder`, `bigvgan_vocoder` and `vocos_vocoder` still use `ggml_conv_1d` and are the next candidates.
 
 ## Known limits
 

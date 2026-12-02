@@ -5,6 +5,7 @@
 #include "engine/framework/core/backend_weight_store.h"
 #include "engine/framework/core/execution_context.h"
 #include "engine/framework/core/module.h"
+#include "engine/framework/modules/optimizations/conv1d_direct.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -85,6 +86,10 @@ struct HiftVocoderWeights {
             int64_t icp = 0;
         };
         std::shared_ptr<AmxParams> amx_params;
+        // weights packed for conv1d_direct (stride 1, F32 kernels not taken by the AMX path); empty when it is off.
+        // The params are filled when the graph is built (the pads are set after loading) and read when it runs.
+        core::TensorValue direct_weight_tensor;
+        std::shared_ptr<conv1d_direct::Params> direct_params;
     };
 
     struct ConvTranspose1dWeights {
