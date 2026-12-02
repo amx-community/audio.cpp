@@ -233,6 +233,19 @@ Their `start_sample` and `end_sample` values use the response's `sample_rate`.
 The multipart transcription route does not forward custom `options`; use the
 JSON request above to select timestamp or chunking options.
 
+A streaming model (`"mode": "streaming"` in the server config) also streams the details while it decodes:
+`/v1/audio/transcriptions/details` with `stream=true` (a file) and `/v1/audio/transcriptions/live/details` (raw PCM at
+any rate). `options={"return_timestamps":"true"}` turns the words on, and OpenAI's
+`chunking_strategy={"type":"server_vad","silence_duration_ms":300}` (or `endpoint_silence_ms` in `options`) sets the end
+of phrase; the SSE stream then carries `transcript.words.delta` (with `confidence`), `input_audio_buffer.speech_started`
+/ `speech_stopped`, `transcript.text.segment` and the full word and segment lists in `transcript.text.done` (see
+`app/server/api.md`). The plain routes (`/v1/audio/transcriptions`, `/live`) stream text only.
+
+```bash
+ffmpeg -i speech.wav -ar 48000 -ac 2 -f s16le - | curl -N -X POST -H 'Expect:' -T - \
+  'http://127.0.0.1:8080/v1/audio/transcriptions/live/details?model=gigaam-v4-stream&sample_rate=48000&channels=2&chunking_strategy=%7B%22type%22%3A%22server_vad%22%2C%22silence_duration_ms%22%3A300%7D&options=%7B%22return_timestamps%22%3A%22true%22%7D'
+```
+
 ## Request Options (use with `--request-option`)
 
 | Option | Default | Meaning |
