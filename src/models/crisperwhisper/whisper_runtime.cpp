@@ -12,6 +12,7 @@
 #include "ggml-alloc.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <sstream>
@@ -289,6 +290,82 @@ CrisperWhisperEncoderDecoderRuntime::CrisperWhisperEncoderDecoderRuntime(
 
 CrisperWhisperEncoderDecoderRuntime::~CrisperWhisperEncoderDecoderRuntime() = default;
 
+std::vector<std::pair<std::string, float>> rank_languages(const std::vector<float> & logits,
+    const std::vector<std::pair<std::string, int32_t>> & languages) {
+    // Softmax over the language logits alone equals the reference, where every other token is masked to -inf.
+    float top = -std::numeric_limits<float>::infinity();
+    for (const auto & [code, id] : languages) {
+        top = std::max(top, logits.at(static_cast<size_t>(id)));
+    }
+    if (!std::isfinite(top)) {
+        throw std::runtime_error("CrisperWhisper language detection returned non-finite logits");
+    }
+    double sum = 0.0;
+    for (const auto & [code, id] : languages) {
+        sum += std::exp(static_cast<double>(logits[static_cast<size_t>(id)] - top));
+    }
+    std::vector<std::pair<std::string, float>> ranked;
+    ranked.reserve(languages.size());
+    for (const auto & [code, id] : languages) {
+        ranked.emplace_back(code, static_cast<float>(std::exp(static_cast<double>(logits[static_cast<size_t>(id)] - top)) / sum));
+    }
+    // Stable: on an exact tie the lower token id wins, as argmax does in the reference.
+    std::stable_sort(ranked.begin(), ranked.end(), [](const auto & a, const auto & b) { return a.second > b.second; });
+    return ranked;
+}
+
+void CrisperWhisperEncoderDecoderRuntime::encode(const std::vector<float> & samples) {
+    const auto max_samples = static_cast<size_t>(assets_.encoder.n_audio_ctx * 320);
+    if (samples.empty() || samples.size() > max_samples) {
+        throw std::runtime_error("CrisperWhisper encoder input must be non-empty and at most 30 seconds");
+    }
+    if (!graphs_) {
+        graphs_ = std::make_unique<Graphs>(assets_, weights_, execution_, encoder_attention_);
+    }
+    if (encoded_ && samples == encoded_samples_) {
+        return;
+    }
+    encoded_ = false;
+    std::vector<float> padded = samples;
+    padded.resize(max_samples, 0.0f);
+    encoded_features_ = frontend_.compute(padded, execution_.config().threads);
+    core::write_tensor_f32(graphs_->features, encoded_features_.values);
+    graphs_->encoder.compute();
+    encoded_samples_ = samples;
+    encoded_ = true;
+}
+
+CrisperWhisperLanguageScores CrisperWhisperEncoderDecoderRuntime::detect_language(const std::vector<float> & samples) {
+    if (assets_.languages.empty() || assets_.start_of_transcript < 0) {
+        throw std::runtime_error("CrisperWhisper language detection needs a multilingual checkpoint with language tokens");
+    }
+    CrisperWhisperLanguageScores out;
+    const auto encoder_start = std::chrono::steady_clock::now();
+    encode(samples);
+    const auto decoder_start = std::chrono::steady_clock::now();
+    out.encoder_ms = std::chrono::duration<double, std::milli>(decoder_start - encoder_start).count();
+    auto & g = *graphs_;
+    for (size_t i = 0; i < g.keys.size(); ++i) {
+        ggml_backend_tensor_memset(g.keys[i].tensor, 0, 0, ggml_nbytes(g.keys[i].tensor));
+        ggml_backend_tensor_memset(g.values[i].tensor, 0, 0, ggml_nbytes(g.values[i].tensor));
+    }
+    g.cursor.reset_to_empty(assets_.max_positions);
+    const auto cursor = g.cursor.next_step();
+    std::vector<float> mask(static_cast<size_t>(assets_.max_positions), -std::numeric_limits<float>::infinity());
+    mask[static_cast<size_t>(cursor.position)] = 0.0f;
+    core::write_tensor_i32(g.token, {assets_.start_of_transcript});
+    core::write_tensor_i32(g.position, {static_cast<int32_t>(cursor.position)});
+    core::write_tensor_i32(g.slot, {static_cast<int32_t>(cursor.cache_slot)});
+    core::write_tensor_f16(g.causal_mask, mask);
+    g.decoder.compute();
+    g.cursor.advance_after_direct_append(1);
+    std::vector<float> logits;
+    core::read_tensor_f32_into(g.logits.tensor, logits);
+    out.ranked = rank_languages(logits, assets_.languages);
+    out.decoder_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - decoder_start).count();
+    return out;
+}
+
 CrisperWhisperDecodeResult CrisperWhisperEncoderDecoderRuntime::transcribe(
     const std::vector<float> & samples, const std::vector<int32_t> & prompt, int64_t max_tokens,
     const std::string & language, double recovery_tail_sec, const std::vector<int32_t> & sibling_prompt) {
@@ -299,16 +376,10 @@ CrisperWhisperDecodeResult CrisperWhisperEncoderDecoderRuntime::transcribe(
     if (prompt.empty() || prompt.size() >= static_cast<size_t>(assets_.max_positions) || max_tokens < 1) {
         throw std::runtime_error("CrisperWhisper invalid decoder prompt or token limit");
     }
-    if (!graphs_) {
-        graphs_ = std::make_unique<Graphs>(assets_, weights_, execution_, encoder_attention_);
-    }
+    encode(samples);
     auto & g = *graphs_;
-    std::vector<float> padded = samples;
-    padded.resize(max_samples, 0.0f);
     CrisperWhisperDecodeResult result;
-    result.features = frontend_.compute(padded, execution_.config().threads);
-    core::write_tensor_f32(g.features, result.features.values);
-    g.encoder.compute();
+    result.features = encoded_features_;
     std::vector<float> logits, attention;
     const auto * active_prompt = &prompt;
     const auto decode_from = [&](size_t keep, std::optional<int32_t> ban_first, size_t min_new_tokens = 0,
