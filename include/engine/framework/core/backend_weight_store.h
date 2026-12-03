@@ -317,6 +317,16 @@ private:
         return nullptr;
     }
 
+    // The [amx] line goes to the engine log when one is set up (--log, a log file, a C API callback), else to stderr;
+    // the text is the same either way.
+    static void amx_note(const std::string & line) {
+        if (debug::log_enabled()) {
+            debug::log_message(debug::LogLevel::Info, line);
+        } else {
+            std::fprintf(stderr, "%s\n", line.c_str());
+        }
+    }
+
     static bool amx_eligible(const ggml_tensor * t) {
         return t->type == GGML_TYPE_Q8_0 && ggml_n_dims(t) == 2 && t->ne[0] % 32 == 0 && t->ne[1] % 32 == 0;
     }
@@ -329,7 +339,7 @@ private:
         if (buft == nullptr) {
             // a build of ggml-cpu without AMX kernels; said only when the store was named explicitly
             if (amx::env_switch("AUDIOCPP_AMX_STORES") == amx::Switch::On) {
-                std::fprintf(stderr, "[amx] %s: AMX buffer type not available, using the default buffer\n", name_.c_str());
+                amx_note("[amx] " + name_ + ": AMX buffer type not available, using the default buffer");
             }
             return;
         }
@@ -358,7 +368,10 @@ private:
                 }
             }
         }
-        std::fprintf(stderr, "[amx] %s: %d Q8_0 tensors, %.1f MiB in the AMX buffer\n", name_.c_str(), count, total / 1048576.0);
+        char line[256];
+        std::snprintf(line, sizeof(line), "[amx] %s: %d Q8_0 tensors, %.1f MiB in the AMX buffer", name_.c_str(), count,
+                      total / 1048576.0);
+        amx_note(line);
     }
 
     bool all_tensors_allocated() const {
