@@ -6380,29 +6380,48 @@ static void ggml_compute_forward_im2col_f32(
     GGML_ASSERT(nb10 == sizeof(float));
 
     // im2col: [N, IC, IH, IW] => [N, OH, OW, IC*KH*KW]
+    // Threads take contiguous blocks of output rows (one row = all IC*KH*KW columns of one output position). Splitting
+    // the channels of each row across threads instead made every thread write KW-element pieces into cache lines
+    // shared with its neighbours; that split is kept only when there are fewer rows than threads.
     {
         float * const wdata = (float *) dst->data;
 
-        for (int64_t in = 0; in < N; in++) {
-            for (int64_t ioh = 0; ioh < OH; ioh++) { // 1
-                for (int64_t iow = 0; iow < OW; iow++) {
-                    for (int64_t iic = ith; iic < IC; iic += nth) {
+        const int64_t nrows = N*OH*OW;
+        const bool split_rows = nrows >= nth;
+        const int64_t dr  = split_rows ? (nrows + nth - 1)/nth : nrows;
+        const int64_t ir0 = split_rows ? MIN(dr*ith, nrows) : 0;
+        const int64_t ir1 = split_rows ? MIN(ir0 + dr, nrows) : nrows;
+        const int64_t ic0 = split_rows ? 0 : ith;
+        const int64_t dic = split_rows ? 1 : nth;
 
-                        // micro kernel
-                        float * dst_data = wdata + (in*OH*OW + ioh*OW + iow)*(IC*KH*KW); // [IC, KH, KW]
-                        const float * const src_data = (float *)((char *) src1->data + in*ofs0 + iic*ofs1); // [IH, IW]
+        for (int64_t ir = ir0; ir < ir1; ++ir) {
+            const int64_t in  = ir/(OH*OW);
+            const int64_t ioh = (ir/OW)%OH;
+            const int64_t iow = ir%OW;
+            float * const dst_data = wdata + ir*(IC*KH*KW); // [IC, KH, KW]
 
-                        for (int64_t ikh = 0; ikh < KH; ikh++) {  // 1
-                            for (int64_t ikw = 0; ikw < KW; ikw++) {
-                                const int64_t iiw = iow*s0 + ikw*d0 - p0;
-                                const int64_t iih = ioh*s1 + ikh*d1 - p1;
+            for (int64_t iic = ic0; iic < IC; iic += dic) {
+                const float * const src_data = (const float *)((const char *) src1->data + in*ofs0 + iic*ofs1); // [IH, IW]
 
-                                if (iih < 0 || iih >= IH || iiw < 0 || iiw >= IW) {
-                                    dst_data[iic*(KH*KW) + ikh*KW + ikw] = 0;
-                                } else {
-                                    dst_data[iic*(KH*KW) + ikh*KW + ikw] = (src_data[iih*IW + iiw]);
-                                }
-                            }
+                for (int64_t ikh = 0; ikh < KH; ikh++) {
+                    const int64_t iih = ioh*s1 + ikh*d1 - p1;
+                    float * const dst_k = dst_data + iic*(KH*KW) + ikh*KW;
+                    if (iih < 0 || iih >= IH) {
+                        memset(dst_k, 0, KW*sizeof(float));
+                        continue;
+                    }
+                    // taps k0 <= ikw < k1 read inside the row: 0 <= iow*s0 + ikw*d0 - p0 < IW
+                    const int64_t base = iow*s0 - p0;
+                    int64_t k0 = 0, k1 = KW;
+                    while (k0 < KW && base + k0*d0 < 0) k0++;
+                    while (k1 > k0 && base + (k1 - 1)*d0 >= IW) k1--;
+                    if (k0 > 0) memset(dst_k, 0, k0*sizeof(float));
+                    if (k1 < KW) memset(dst_k + k1, 0, (KW - k1)*sizeof(float));
+                    if (d0 == 1) {
+                        if (k1 > k0) memcpy(dst_k + k0, src_data + iih*IW + base + k0, (k1 - k0)*sizeof(float));
+                    } else {
+                        for (int64_t ikw = k0; ikw < k1; ikw++) {
+                            dst_k[ikw] = src_data[iih*IW + base + ikw*d0];
                         }
                     }
                 }
@@ -6458,38 +6477,58 @@ static void ggml_compute_forward_im2col_f16(
     GGML_ASSERT(nb10 == ggml_type_size(src1->type));
 
     // im2col: [N, IC, IH, IW] => [N, OH, OW, IC*KH*KW]
+    // Threads take contiguous blocks of output rows (one row = all IC*KH*KW columns of one output position). Splitting
+    // the channels of each row across threads instead made every thread write KW-element pieces into cache lines
+    // shared with its neighbours; that split is kept only when there are fewer rows than threads.
     {
         ggml_fp16_t * const wdata = (ggml_fp16_t *) dst->data;
 
-        for (int64_t in = 0; in < N; in++) {
-            for (int64_t ioh = 0; ioh < OH; ioh++) { // 1
-                for (int64_t iow = 0; iow < OW; iow++) {
-                    for (int64_t iic = ith; iic < IC; iic += nth) {
+        const int64_t nrows = N*OH*OW;
+        const bool split_rows = nrows >= nth;
+        const int64_t dr  = split_rows ? (nrows + nth - 1)/nth : nrows;
+        const int64_t ir0 = split_rows ? MIN(dr*ith, nrows) : 0;
+        const int64_t ir1 = split_rows ? MIN(ir0 + dr, nrows) : nrows;
+        const int64_t ic0 = split_rows ? 0 : ith;
+        const int64_t dic = split_rows ? 1 : nth;
 
-                        // micro kernel
-                        ggml_fp16_t * dst_data = wdata + (in*OH*OW + ioh*OW + iow)*(IC*KH*KW); // [IC, KH, KW]
-                        const float * const src_data_f32 = src1->type == GGML_TYPE_F32
-                            ? (const float *)((const char *) src1->data + in*ofs0 + iic*ofs1)
-                            : nullptr; // [IH, IW]
-                        const ggml_fp16_t * const src_data_f16 = src1->type == GGML_TYPE_F16
-                            ? (const ggml_fp16_t *)((const char *) src1->data + in*ofs0 + iic*ofs1)
-                            : nullptr; // [IH, IW]
+        for (int64_t ir = ir0; ir < ir1; ++ir) {
+            const int64_t in  = ir/(OH*OW);
+            const int64_t ioh = (ir/OW)%OH;
+            const int64_t iow = ir%OW;
+            ggml_fp16_t * const dst_data = wdata + ir*(IC*KH*KW); // [IC, KH, KW]
 
-                        for (int64_t ikh = 0; ikh < KH; ikh++) {  // 1
-                            for (int64_t ikw = 0; ikw < KW; ikw++) {
-                                const int64_t iiw = iow*s0 + ikw*d0 - p0;
-                                const int64_t iih = ioh*s1 + ikh*d1 - p1;
+            for (int64_t iic = ic0; iic < IC; iic += dic) {
+                const float * const src_data_f32 = src1->type == GGML_TYPE_F32
+                    ? (const float *)((const char *) src1->data + in*ofs0 + iic*ofs1)
+                    : nullptr; // [IH, IW]
+                const ggml_fp16_t * const src_data_f16 = src1->type == GGML_TYPE_F16
+                    ? (const ggml_fp16_t *)((const char *) src1->data + in*ofs0 + iic*ofs1)
+                    : nullptr; // [IH, IW]
 
-                                if (iih < 0 || iih >= IH || iiw < 0 || iiw >= IW) {
-                                    dst_data[iic*(KH*KW) + ikh*KW + ikw] = 0;
-                                } else {
-                                    if (src_data_f32 != nullptr) {
-                                        dst_data[iic*(KH*KW) + ikh*KW + ikw] = GGML_CPU_FP32_TO_FP16(src_data_f32[iih*IW + iiw]);
-                                    } else {
-                                        dst_data[iic*(KH*KW) + ikh*KW + ikw] = src_data_f16[iih*IW + iiw];
-                                    }
-                                }
-                            }
+                for (int64_t ikh = 0; ikh < KH; ikh++) {
+                    const int64_t iih = ioh*s1 + ikh*d1 - p1;
+                    ggml_fp16_t * const dst_k = dst_data + iic*(KH*KW) + ikh*KW;
+                    if (iih < 0 || iih >= IH) {
+                        memset(dst_k, 0, KW*sizeof(ggml_fp16_t));
+                        continue;
+                    }
+                    // taps k0 <= ikw < k1 read inside the row: 0 <= iow*s0 + ikw*d0 - p0 < IW
+                    const int64_t base = iow*s0 - p0;
+                    int64_t k0 = 0, k1 = KW;
+                    while (k0 < KW && base + k0*d0 < 0) k0++;
+                    while (k1 > k0 && base + (k1 - 1)*d0 >= IW) k1--;
+                    if (k0 > 0) memset(dst_k, 0, k0*sizeof(ggml_fp16_t));
+                    if (k1 < KW) memset(dst_k + k1, 0, (KW - k1)*sizeof(ggml_fp16_t));
+                    if (d0 == 1) {
+                        if (k1 > k0 && src_data_f32 != nullptr) {
+                            ggml_cpu_fp32_to_fp16(src_data_f32 + iih*IW + base + k0, dst_k + k0, k1 - k0);
+                        } else if (k1 > k0) {
+                            memcpy(dst_k + k0, src_data_f16 + iih*IW + base + k0, (k1 - k0)*sizeof(ggml_fp16_t));
+                        }
+                    } else {
+                        for (int64_t ikw = k0; ikw < k1; ikw++) {
+                            const int64_t iiw = base + ikw*d0;
+                            dst_k[ikw] = src_data_f32 != nullptr ? GGML_CPU_FP32_TO_FP16(src_data_f32[iih*IW + iiw]) : src_data_f16[iih*IW + iiw];
                         }
                     }
                 }
