@@ -85,6 +85,12 @@ add_engine_test(convnext_modules_test
 # cpu_extra_buffers
 add_engine_test(cpu_extra_buffers_test tests/unittests/test_cpu_extra_buffers.cpp)
 
+# Language detection: language token table and ranking (CrisperWhisper, synthetic tokenizers)
+if (crisperwhisper IN_LIST AUDIOCPP_LINKED_MODELS)
+    add_engine_test(crisperwhisper_language_test tests/unittests/test_crisperwhisper_language.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/model_specs/crisperwhisper.json)
+endif()
+
 # Filesystem byte cache (no model checkpoints).
 add_engine_test(disk_cache_test tests/unittests/test_disk_cache.cpp --log)
 

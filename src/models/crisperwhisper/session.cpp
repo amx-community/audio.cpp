@@ -126,6 +126,20 @@ public:
     }
 
 private:
+    void detect_language(const std::vector<float> & samples) {
+        const auto scores = runtime_->detect_language(samples);
+        language_ = scores.ranked.front().first;
+        std::string top;
+        for (size_t i = 0; i < std::min<size_t>(5, scores.ranked.size()); ++i) {
+            top += (i ? "," : "") + scores.ranked[i].first + ':' + std::to_string(scores.ranked[i].second);
+        }
+        trace(debug::LogLevel::Info, "crisperwhisper", "detected_language=" + language_ + " probability=" +
+            std::to_string(scores.ranked.front().second) + " top=" + top + " step_ms=" + std::to_string(scores.decoder_ms) +
+            " encoder_ms=" + std::to_string(scores.encoder_ms));
+        debug::timing_log_scalar("crisperwhisper.language_detection_ms", scores.decoder_ms);
+        debug::timing_log_scalar("crisperwhisper.detected_language", language_);
+        debug::timing_log_scalar("crisperwhisper.language_probability", static_cast<double>(scores.ranked.front().second));
+    }
     void begin(const runtime::TaskRequest & request) {
         runtime::validate_spec_backed_request_options(request.options, *contract_, "CrisperWhisper");
         if (!request.audio_input) {
@@ -172,6 +186,11 @@ private:
         }
         if (chunk_mode == audio::AudioChunkMode::None && audio_.size() > 480000) {
             throw std::runtime_error("CrisperWhisper audio exceeds 30 seconds; use audio_chunk_mode=auto");
+        }
+        if (language_ == "auto" && !audio_.empty()) {
+            // Detect the spoken language once, on the first window; decoding that window reuses its encoder pass.
+            const auto first = std::min<size_t>(audio_.size(), static_cast<size_t>(duration * 16000));
+            detect_language({audio_.begin(), audio_.begin() + static_cast<std::ptrdiff_t>(first)});
         }
         hop_ = static_cast<int64_t>((duration - overlap) * 16000);
         window_ = static_cast<int64_t>(duration * 16000);
