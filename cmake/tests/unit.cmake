@@ -92,6 +92,9 @@ add_engine_test(disk_cache_test tests/unittests/test_disk_cache.cpp --log)
 if (crisperwhisper IN_LIST AUDIOCPP_LINKED_MODELS)
     add_engine_test(crisperwhisper_transcript_alignment_test
         tests/unittests/test_crisperwhisper_transcript_alignment.cpp)
+    # Encoder GELU choice by backend (approx erf only where the backend has the kernel)
+    add_engine_test(crisperwhisper_encoder_gelu_test
+        tests/unittests/test_crisperwhisper_encoder_gelu.cpp)
 endif()
 
 # ctc_host_decoder

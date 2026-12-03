@@ -11,12 +11,36 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <iomanip>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
 
 namespace engine::models::crisperwhisper {
+
+modules::GeluApproximation select_encoder_gelu(const std::optional<std::string> & requested,
+    core::BackendType backend, bool approx_supported) {
+    if (requested.has_value() && *requested != "exact" && *requested != "approx_erf") {
+        throw std::runtime_error("CrisperWhisper encoder_gelu must be exact or approx_erf");
+    }
+    const bool approx = requested.has_value() ? *requested == "approx_erf" : backend == core::BackendType::Cpu;
+    return approx && approx_supported ? modules::GeluApproximation::ApproxErf : modules::GeluApproximation::ExactErf;
+}
+
+bool backend_supports_gelu_erf_approx(ggml_backend_t backend) {
+    if (backend == nullptr) {
+        return false;
+    }
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(
+        ggml_init({4 * ggml_tensor_overhead(), nullptr, true}), ggml_free);
+    if (ctx == nullptr) {
+        throw std::runtime_error("CrisperWhisper: failed to initialize the GELU probe context");
+    }
+    ggml_tensor * x = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 1280, 1500);
+    return ggml_backend_supports_op(backend, ggml_gelu_erf_approx(ctx.get(), x));
+}
+
 namespace {
 
 class CrisperWhisperSession final : public runtime::RuntimeSessionBase,
@@ -40,15 +64,20 @@ public:
         if (encoder_attention != "explicit" && encoder_attention != "flash") {
             throw std::runtime_error("CrisperWhisper encoder_attention must be explicit or flash");
         }
-        const auto encoder_gelu =
-            runtime::find_option(options.options, {"crisperwhisper.encoder_gelu"}).value_or("approx_erf");
-        if (encoder_gelu != "exact" && encoder_gelu != "approx_erf") {
-            throw std::runtime_error("CrisperWhisper encoder_gelu must be exact or approx_erf");
-        }
+        const auto encoder_gelu = runtime::find_option(options.options, {"crisperwhisper.encoder_gelu"});
         CrisperWhisperRuntimeOptions runtime_options;
         runtime_options.encoder_flash_attention = encoder_attention == "flash";
-        runtime_options.encoder_gelu = encoder_gelu == "approx_erf" ?
-            modules::GeluApproximation::ApproxErf : modules::GeluApproximation::ExactErf;
+        runtime_options.encoder_gelu = select_encoder_gelu(encoder_gelu, execution_context().backend_type(),
+            backend_supports_gelu_erf_approx(execution_context().backend()));
+        if (encoder_gelu == "approx_erf" && runtime_options.encoder_gelu != modules::GeluApproximation::ApproxErf) {
+            constexpr const char * warning =
+                "crisperwhisper.encoder_gelu=approx_erf needs the CPU backend; this backend uses exact.";
+            if (debug::log_enabled()) {
+                debug::log_message(debug::LogLevel::Warning, "crisperwhisper", warning);
+            } else {
+                std::fprintf(stderr, "[warning][crisperwhisper] %s\n", warning);
+            }
+        }
         weights_ = load_weights(*assets_, execution_context(), type);
         runtime_ = std::make_unique<CrisperWhisperEncoderDecoderRuntime>(*assets_, *weights_, execution_context(),
             runtime_options);

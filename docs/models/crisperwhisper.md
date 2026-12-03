@@ -52,7 +52,7 @@ fork both fast lowerings are the default; `explicit` / `exact` give the referenc
 | Session option | Values | Effect |
 |---|---|---|
 | `crisperwhisper.encoder_attention` | `flash` (default), `explicit` | `flash` runs encoder self-attention through `ggml_flash_attn_ext` instead of matmul + softmax over a `[heads, 1500, 1500]` score tensor. On CPU this is the largest single saving. On CPUs with AMX the tiled kernel uses BF16 tiles (fork: on by default, `GGML_FA_AMX=0` turns it off). |
-| `crisperwhisper.encoder_gelu` | `approx_erf` (default), `exact` | `approx_erf` uses the vectorized CPU erf kernel for the encoder GELUs instead of the scalar `erff` loop. |
+| `crisperwhisper.encoder_gelu` | `approx_erf` (default on CPU), `exact` (default on other backends) | `approx_erf` uses the vectorized CPU erf kernel for the encoder GELUs instead of the scalar `erff` loop. The kernel (`GGML_UNARY_OP_GELU_ERF_APPROX`) exists only in the ggml CPU backend, so on CUDA, Metal, Vulkan and other backends the default is `exact`; an explicit `approx_erf` there falls back to `exact` with a warning. |
 
 `flash` and `approx_erf` change rounding, so a word can occasionally differ from the
 explicit path; they do not change the decoding algorithm. Each window's log line reports

@@ -233,8 +233,7 @@
           "exact",
           "approx_erf"
         ],
-        "description": "Encoder GELU: exact erf, or the vectorized CPU erf kernel (faster, last bits can differ).",
-        "default": "approx_erf"
+        "description": "Encoder GELU: exact erf, or the vectorized CPU erf kernel (faster, last bits can differ). Unset: approx_erf on the CPU backend, exact on other backends, which lack the kernel; approx_erf there falls back to exact with a warning."
       }
     ],
     "load": []

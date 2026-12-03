@@ -10,6 +10,7 @@
 #include "engine/framework/tokenizers/llama_bpe.h"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -76,6 +77,14 @@ std::vector<CrisperWhisperWord> align_transcript(const std::string & text,
 std::shared_ptr<const CrisperWhisperAssets> load_assets(const std::filesystem::path & path);
 std::unique_ptr<CrisperWhisperWeights> load_weights(
     const CrisperWhisperAssets & assets, core::ExecutionContext & execution, assets::TensorStorageType type);
+
+// Encoder GELU for the session option crisperwhisper.encoder_gelu (nullopt when unset). Unset: approx_erf on the CPU
+// backend, exact on any other backend. approx_erf on a backend that lacks the op (approx_supported false) gives exact;
+// the session warns. Any other value throws.
+modules::GeluApproximation select_encoder_gelu(const std::optional<std::string> & requested,
+    core::BackendType backend, bool approx_supported);
+// Whether the backend runs ggml_gelu_erf_approx (GGML_UNARY_OP_GELU_ERF_APPROX); ggml has a kernel only on CPU.
+bool backend_supports_gelu_erf_approx(ggml_backend_t backend);
 
 // Encoder lowering choices (session options crisperwhisper.encoder_attention / crisperwhisper.encoder_gelu).
 struct CrisperWhisperRuntimeOptions {
