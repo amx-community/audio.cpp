@@ -21,6 +21,42 @@ The BF16 and Q8_0 GGUF packages contain the tokenizer and configuration. Use
 `crisperwhisper-2-large-q8_0.gguf` for the smaller package; no external tokenizer
 files are required.
 
+## Plain Whisper checkpoints (fork)
+
+In this fork the `crisperwhisper` family also runs plain Whisper checkpoints, whose
+tokenizer has no CrisperWhisper mode tokens. Checked with two models:
+
+| Checkpoint | License | FLEURS ru WER | FLEURS en WER |
+|---|---|---|---|
+| [openai/whisper-large-v3-turbo](https://huggingface.co/openai/whisper-large-v3-turbo) | MIT | 4.42 % | 4.34 % |
+| TheWhisper large-v3-turbo ([TheStageAI/thewhisper-large-v3-turbo](https://huggingface.co/TheStageAI/thewhisper-large-v3-turbo), a fine-tune of turbo) | CC BY 4.0 | 3.93 % | 4.10 % |
+
+When `[verbatim_1]` is not in the vocabulary, the prompt skips the mode tokens and
+puts the previous window's text after `<|startofprev|>`, the way Whisper was trained.
+`verbatim` and `intended` then give the same prompt, and `verbatimize` is refused.
+Language detection, long-form seeking, the faster encoder and the AMX paths work as
+for CrisperWhisper 2.0. The embedded model spec is the family's, so the loader log
+names the variant "CrisperWhisper 2.0" for these files too.
+
+The numbers: FLEURS test sets (775 Russian, 647 English utterances), q8_0 GGUFs,
+explicit `language`, CUDA on an NVIDIA RTX 5060 Ti 16 GB, Whisper's text normalizers
+with `ё` folded into `е` for Russian, corpus WER. TheWhisper is better on Russian by
+0.50 points (paired bootstrap, 95 % interval -0.80 to -0.21) and on English by 0.24
+(-0.51 to +0.01, borderline). Speed and memory are the same for both: 122 s for the
+Russian set and 82 s for the English one including model load, about 1.2 GiB of VRAM
+above idle.
+The same weights in whisper.cpp's q8_0 format, run on CPU by a whisper.cpp-based
+engine, give the same WER within 0.05 points.
+
+Convert them like any checkpoint of the family (see [Conversion](#conversion)),
+with `--type q8_0`. TheWhisper's `model.safetensors` is FP32, while turbo's is F16;
+the converter keeps the tensors it does not quantize (convolutions, norms, biases) in
+the source type, so cast the FP32 checkpoint to F16 first to get turbo's layout:
+587 tensors, 232 of them Q8_0 and 355 F16, about 934 MB. TheWhisper ships an empty
+`suppress_tokens` list where turbo suppresses 88 tokens; the family reads the list
+from each checkpoint's `generation_config.json`, so this is a difference of the
+models, not of the engine.
+
 ## CLI
 
 ```bash
