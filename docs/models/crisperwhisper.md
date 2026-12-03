@@ -61,7 +61,17 @@ audiocpp_cli --task asr --family crisperwhisper \
 
 Use `transcription_mode=intended` for cleaned transcription, including normalized
 numbers. The default `verbatim` mode preserves disfluencies and vocal events.
-Language is supplied explicitly; it is not automatically detected.
+
+With `language=auto`, the spoken language is detected once per request: one
+decoder step after `<|startoftranscript|>` on the first window (the first 30
+seconds by default), taking the most likely language token, as `detect_language`
+does in openai/whisper. Every window of the request is then transcribed in that
+language, and the detected code is returned in the transcript `language` field.
+The log line `detected_language=` shows the probability and the runner-up
+languages. Detection reuses the encoder pass of the first window, so it costs a
+single decoder step. An explicit code, or no `language` (English), decodes exactly
+as before. A recording that switches language mid-way keeps the first window's
+language; send such parts as separate requests.
 
 To restore disfluencies in a known clean transcript, use
 `--request-option transcription_mode=verbatimize --text "Your clean transcript"`.
@@ -157,7 +167,7 @@ live microphone chunks. See [usage](../usage.md) for server options.
 
 | Option | Default | Meaning |
 |---|---|---|
-| `language` | `en` | Whisper language code, such as `de`, `fr`, `es`, or `ja`. |
+| `language` | `en` | Whisper language code, such as `de`, `fr`, `es`, or `ja`; `auto` detects it from the first window. |
 | `transcription_mode` | `verbatim` | `verbatim`, `intended`, or `verbatimize` with a clean transcript supplied through `--text`. |
 | `return_timestamps` | `false` | Return word timestamps. |
 | `max_tokens` | `256` | Maximum generated tokens per window, up to 439 and limited by remaining decoder context. |
