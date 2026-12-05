@@ -225,6 +225,11 @@ struct CrisperWhisperEncoderDecoderRuntime::Graphs {
         encoder_config.use_flash_attention =
             encoder_uses_flash_attention(execution.backend(), a.encoder, encoder_attention);
         encoder_config.gelu = encoder_gelu(execution.backend_type());
+        // On the CPU backend the precision changes nothing but whether the AMX-BF16 flash attention tiles may run
+        // (on by default where the CPU has AMX; GGML_FA_AMX=0 or AUDIOCPP_AMX=0 turns them off).
+        if (execution.backend_type() == core::BackendType::Cpu) {
+            encoder_config.flash_attention_precision = GGML_PREC_DEFAULT;
+        }
         auto encoded = modules::WhisperEmbeddingModule(encoder_config).build(ctx, features, w.encoder);
         modules::AttentionConfig cross_config{d, h, true};
         cross_config.use_packed_kv = true;
