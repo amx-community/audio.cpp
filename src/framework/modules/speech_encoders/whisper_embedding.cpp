@@ -39,7 +39,8 @@ core::TensorValue whisper_attention(
     const WhisperAttentionWeights & weights,
     int64_t hidden_size,
     int64_t heads,
-    bool flash) {
+    bool flash,
+    ggml_prec flash_precision) {
     const int64_t head_dim = hidden_size / heads;
     const float scale = 1.0F / std::sqrt(static_cast<float>(head_dim));
     const LinearModule query({hidden_size, hidden_size, true});
@@ -58,7 +59,7 @@ core::TensorValue whisper_attention(
     if (flash) {
         // [batch, frames, heads, head_dim]; scale 1/sqrt(head_dim) on q @ k^T as below.
         auto context = ScaledDotProductAttentionModule({head_dim, ScaledDotProductAttentionLowering::FlashPreserveViews,
-            GGML_PREC_F32}).build(ctx, q_heads, k_heads, v_heads);
+            flash_precision}).build(ctx, q_heads, k_heads, v_heads);
         context = core::reshape_tensor(
             ctx,
             ensure_contiguous(ctx, context),
@@ -95,7 +96,7 @@ core::TensorValue encoder_layer(
     });
     auto attn_input = norm.build(ctx, input, weights.attention_norm);
     auto attn_out = whisper_attention(ctx, attn_input, weights.attention, config.n_audio_state, config.n_audio_head,
-        config.use_flash_attention);
+        config.use_flash_attention, config.flash_attention_precision);
     auto x = AddModule().build(ctx, input, attn_out);
     auto mlp_input = norm.build(ctx, x, weights.mlp_norm);
     auto mlp_out = mlp.build(ctx, mlp_input, weights.mlp);

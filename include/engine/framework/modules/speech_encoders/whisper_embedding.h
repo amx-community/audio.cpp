@@ -7,6 +7,8 @@
 #include "engine/framework/modules/linear_module.h"
 #include "engine/framework/modules/norm_modules.h"
 
+#include "ggml.h"
+
 #include <cstdint>
 #include <vector>
 
@@ -22,6 +24,9 @@ struct WhisperEmbeddingConfig {
     // Self-attention through ggml_flash_attn_ext instead of matmul + softmax: no [heads, frames, frames] score
     // tensor. Same math; rounding differs.
     bool use_flash_attention = false;
+    // ggml_flash_attn_ext precision of that path. The CPU backend computes it the same at either value, except that
+    // its AMX-BF16 tiles (fa-amx.h) are used only at GGML_PREC_DEFAULT.
+    ggml_prec flash_attention_precision = GGML_PREC_F32;
     // GELU after the two convolutions and in the MLPs. ApproxErf (ggml_gelu_erf_approx) has a kernel only on the CPU
     // backend.
     GeluApproximation gelu = GeluApproximation::ExactErf;
