@@ -208,8 +208,10 @@ struct CrisperWhisperEncoderDecoderRuntime::Graphs {
         for (int64_t i = 0; i < a.decoder_layers; ++i) {
             keys.push_back(core::make_tensor(ctx, GGML_TYPE_F16, TensorShape::from_dims({1, a.max_positions, h, d / h})));
             values.push_back(core::make_tensor(ctx, GGML_TYPE_F16, TensorShape::from_dims({1, a.max_positions, h, d / h})));
+            // The value cache is stored transposed, [1, h, d / h, frames]: the per-step probabilities @ V
+            // matmul wants it that way and would otherwise copy it into this layout on every decoder step.
             cross.push_back({core::make_tensor(ctx, GGML_TYPE_F16, TensorShape::from_dims({1, h, frames, d / h})),
-                             core::make_tensor(ctx, GGML_TYPE_F16, TensorShape::from_dims({1, h, frames, d / h}))});
+                             core::make_tensor(ctx, GGML_TYPE_F16, TensorShape::from_dims({1, h, d / h, frames}))});
         }
         buffer.reset(ggml_backend_alloc_ctx_tensors(state.get(), execution.backend()));
         if (!buffer) {
@@ -229,7 +231,8 @@ struct CrisperWhisperEncoderDecoderRuntime::Graphs {
         for (size_t i = 0; i < w.decoder.size(); ++i) {
             const auto kv = modules::CrossAttentionModule(cross_config).build_key_value(ctx, encoded, w.decoder[i].cross_attention);
             ggml_build_forward_expand(encoder.graph, ggml_cpy(ctx.ggml, kv.key.tensor, cross[i].key.tensor));
-            ggml_build_forward_expand(encoder.graph, ggml_cpy(ctx.ggml, kv.value.tensor, cross[i].value.tensor));
+            const auto value_t = modules::TransposeModule({{0, 1, 3, 2}, 4}).build(ctx, kv.value);
+            ggml_build_forward_expand(encoder.graph, ggml_cpy(ctx.ggml, value_t.tensor, cross[i].value.tensor));
         }
         encoder.allocate();
 
@@ -257,7 +260,10 @@ struct CrisperWhisperEncoderDecoderRuntime::Graphs {
             TensorValue probabilities;
             const bool capture = std::any_of(a.alignment_heads.begin(), a.alignment_heads.end(),
                 [&](const auto & head) { return head.first == static_cast<int64_t>(i); });
-            y = modules::CrossAttentionModule(cross_config).build_cached(ctx, y, cross[i],
+            // [1, h, frames, d / h] view of the transposed value cache; the matmul transposes it back for free.
+            const modules::CrossAttentionKeyValue cross_kv{cross[i].key,
+                modules::TransposeModule({{0, 1, 3, 2}, 4}).build(ctx, cross[i].value)};
+            y = modules::CrossAttentionModule(cross_config).build_cached(ctx, y, cross_kv,
                 layer.cross_attention, memory_mask, nullptr, capture ? &probabilities : nullptr);
             if (capture) {
                 for (size_t k = 0; k < a.alignment_heads.size(); ++k) {
