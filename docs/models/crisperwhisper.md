@@ -43,6 +43,23 @@ display name, "CrisperWhisper 2.0".
 
 Both packages are Q8_0 GGUFs converted from the original safetensors.
 
+Word error rate of the two packages, measured for this fork:
+
+| Package | FLEURS ru WER | FLEURS en WER |
+|---|---|---|
+| `whisper_large_v3_turbo_q8_0` | 4.42 % | 4.34 % |
+| `thewhisper_large_v3_turbo_q8_0` | 3.93 % | 4.10 % |
+
+FLEURS test sets (775 Russian, 647 English utterances), explicit `language`, CUDA
+on an NVIDIA RTX 5060 Ti 16 GB, Whisper's text normalizers with `ё` folded into
+`е` for Russian, corpus WER. TheWhisper is better on Russian by 0.50 points
+(paired bootstrap, 95 % interval -0.80 to -0.21) and on English by 0.24 (-0.51 to
++0.01, borderline). Speed and memory are the same for both: 122 s for the Russian
+set and 82 s for the English one including model load, about 1.2 GiB of VRAM above
+idle. The same weights in whisper.cpp's q8_0 format, run on CPU by a
+whisper.cpp-based engine, give the same WER within 0.05 points. Language detection
+and the AMX paths of this fork work for both packages as for CrisperWhisper 2.0.
+
 Convert them like CrisperWhisper (see [Conversion](#conversion)), for example with
 `--type q8_0`. The converter keeps the tensors it does not quantize (convolutions,
 norms, biases) in the source type, so cast a checkpoint stored in FP32 (such as
