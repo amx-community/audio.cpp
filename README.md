@@ -1,3 +1,455 @@
+# amx-community/audio.cpp — a CPU-first fork for Intel AMX
+
+This is a fork of [0xShug0/audio.cpp](https://github.com/0xShug0/audio.cpp) tuned for **CPU-only inference on Intel Xeon
+with AMX** (Advanced Matrix Extensions: Sapphire Rapids and newer). We run it in production on an
+**Intel Xeon Gold 5412U (Sapphire Rapids, 24 cores, AMX-INT8/BF16) with 256 GB DDR5 and no GPU** — speech recognition
+and TTS for a personal voice assistant.
+
+- **Default branch `amx`** = upstream + a short, linear series of patches; `main` mirrors upstream. Each rebase onto a
+  newer upstream is tagged `amx-<date>-<upstream sha>`; the current base is upstream `6f2aa49` (`amx-2026-12-04-6f2aa49`).
+- **AMX switches itself on.** Where the CPU has AMX, the fork's AMX paths turn on by themselves: each checks CPUID and, on
+  Linux, asks the kernel for the AMX tile state at run time. On any other CPU they quietly stay off, so the same code serves
+  Xeons with AMX, older Intel CPUs and AMD. `AUDIOCPP_AMX=0` turns all of them off, and each path also has its own switch
+  ([table](#amx-on-by-default)). They round to BF16 or INT8, the way GPU stacks use FP16 or BF16, so the texts are not bit
+  for bit those of the stock path; WER with and without AMX is [below](#amx-on-by-default).
+- **On CPUs without AMX the fork matches upstream** in speed: GigaAM-v4, 10 min of Russian speech, Ryzen 9 5950X (AVX2,
+  14 threads, 5 runs each): Q8_0 10.46 s against upstream's 10.57 s, F16 8.51 s against 8.58 s; streaming at 320 ms
+  within ±3 %. Its GigaAM texts differ from upstream's only where the fork means them to (the checkpoint's F16 RoPE
+  tables, 30 s long-form chunks).
+- The direct F32 1-D convolution (`conv1d_direct`: AVX2 / AVX-512, no AMX) is upstream for GigaEdge TTS
+  ([#1488](https://github.com/0xShug0/audio.cpp/pull/1488), session option `gigaedge_tts.conv1d_direct`) and, since [#1528](https://github.com/0xShug0/audio.cpp/pull/1528), for the HiFT vocoder of
+  CosyVoice3 (session option `cosyvoice3.conv1d_direct`, `auto` by default on a CPU session). The fork's environment switch
+  for it (`AUDIOCPP_CONV1D_DIRECT`) is gone. Where the CPU has AMX-BF16, the fork's AMX convolutions take the HiFT
+  convolutions they fit and the direct kernel runs the rest, as before.
+- **Upstream now** (started here, merged into 0xShug0/audio.cpp): the GigaAM-v4 port
+  ([#1434](https://github.com/0xShug0/audio.cpp/pull/1434), [#1440](https://github.com/0xShug0/audio.cpp/pull/1440)),
+  GigaAM-v4 streaming with word timestamps, any input rate and end of phrase
+  ([#1473](https://github.com/0xShug0/audio.cpp/pull/1473)), and the graph optimizer fix that kept copies which back
+  views ([#1476](https://github.com/0xShug0/audio.cpp/pull/1476)); since the previous rebase also GigaEdge TTS with the
+  direct Conv1d kernel ([#1488](https://github.com/0xShug0/audio.cpp/pull/1488), the reviewed version: the kernel is chosen per session and only on the CPU
+  backend), the kind of word list a stream event carries ([#1499](https://github.com/0xShug0/audio.cpp/pull/1499)) and Kroko's spans in samples of the input
+  audio ([#1500](https://github.com/0xShug0/audio.cpp/pull/1500)), next to upstream's GigaAM-v4 CUDA attention fix ([#1497](https://github.com/0xShug0/audio.cpp/pull/1497)); words, voice
+  activity and segments of a streaming transcription on the server's details routes (`/v1/audio/transcriptions/details`
+  with `stream=true`, `/v1/audio/transcriptions/live/details`; [#1477](https://github.com/0xShug0/audio.cpp/pull/1477)); and, since the 97bf100 rebase, the
+  GigaEdge follow-ups (bounded per-length graph caches, the package download from amx-community/GigaEdge-TTS-GGUF;
+  [#1514](https://github.com/0xShug0/audio.cpp/pull/1514)) and the HiFT vocoder of CosyVoice3 through `conv1d_direct` ([#1528](https://github.com/0xShug0/audio.cpp/pull/1528)); and, since the 6f2aa49
+  rebase, the fork's Whisper work: the faster encoder (flash attention, approximate erf GELU on the CPU backend;
+  [#1538](https://github.com/0xShug0/audio.cpp/pull/1538)), plain Whisper checkpoints with ready packages for Whisper large-v3-turbo and TheWhisper
+  large-v3-turbo ([#1553](https://github.com/0xShug0/audio.cpp/pull/1553)) and long-form windows that start at the last kept word
+  ([#1537](https://github.com/0xShug0/audio.cpp/pull/1537)). The fork no longer carries its own copies.
+  GigaAM Multilingual-v2 came upstream from another contributor ([#1475](https://github.com/0xShug0/audio.cpp/pull/1475));
+  it shares the Zapformer code, so the fork's AMX paths and RoPE tables apply to it (checked, see
+  [below](#multilingual-v2-with-the-amx-paths)); the other GigaAM additions share the code but were not checked on it. GGUFs converted before #1440 do not load and must
+  be re-converted with `tools/gguf/gigaam_asr_convert.py`; the ready GGUFs at
+  [amx-community/GigaAM-v4-GGUF](https://huggingface.co/amx-community/GigaAM-v4-GGUF) are in the new format.
+- **Server threads (upstream, since this base):** `--threads` (or `threads` in the config) now sets the OpenMP thread
+  count as well ([#1510](https://github.com/0xShug0/audio.cpp/pull/1510)), so `OMP_NUM_THREADS` no longer has to be set next to it, and the server's default is
+  4 threads, as the CLI's ([#1518](https://github.com/0xShug0/audio.cpp/pull/1518)): set `threads` explicitly on a big CPU.
+- **GigaAM-v4 beyond upstream**: word confidence, the `ctc` revision, both heads at once, hotwords, GigaAM's own VAD for
+  long audio, token timestamps, chunked offline mode, the checkpoint's F16 RoPE tables and (fork-only) beam search. See
+  [below](#gigaam-v4).
+- **GigaEdge TTS** (Russian, on-device class; upstream since #1488): matches the vendor SDK and is faster than it on
+  1–16 threads. See
+  [below](#gigaedge-tts).
+- The upstream README follows below unchanged.
+
+## What the fork adds
+
+| Change | How to enable | What it does |
+|---|---|---|
+| AMX weight buffer | on by default with AMX-INT8; `AUDIOCPP_AMX_STORES=0` turns it off, `=<store>[,<store>…]` or `all` picks the stores | Q8_0 matrices of the weight stores go to ggml's AMX buffer type, so their MUL_MATs run on AMX-INT8 tiles |
+| AMX flash attention | on by default with AMX-BF16; `GGML_FA_AMX=0` turns it off | Q·Kᵀ and softmax·V of the tiled CPU flash attention on AMX-BF16 tiles |
+| AMX Conv1d for HiFT | on by default with AMX-BF16; `AUDIOCPP_HIFT_AMX=0` turns it off | stride-1 Conv1d of the HiFT vocoder on AMX-BF16 tiles, no im2col |
+| RoPE memo | `GGML_ROPE_MEMO=1` (opt-in, not AMX) | caches RoPE sin/cos rows that DiT models recompute in every layer and step |
+| GigaAM-v4 beyond upstream | `head=both`, `hotwords`, `gigaam_asr.vad_model_path=gigaam-v4-vad.gguf`, `beam_size`, … | word confidence, the `ctc` revision, both heads, hotwords, `transcribe_longform` segmentation, beam search, the checkpoint's F16 RoPE tables; see [below](#gigaam-v4) |
+| Plain Whisper | upstream since [#1553](https://github.com/0xShug0/audio.cpp/pull/1553): packages `whisper_large_v3_turbo_q8_0` and `thewhisper_large_v3_turbo_q8_0` of the `crisperwhisper` family | the fork adds the FLEURS WER of both on the model page, ru / en: turbo 4.42 / 4.34 %, TheWhisper 3.93 / 4.10 % (CUDA; Russian with ё folded into е); see [the model page](docs/models/crisperwhisper.md#plain-whisper-checkpoints). On long recordings on the CPU we recommend TheWhisper, see [below](#whisper-on-long-recordings) |
+| Whisper language detection | `language=auto` (now the default) or no language | one decoder step on the first 30 s picks the language (as `detect_language` in openai/whisper); it is returned in the transcription JSON |
+| Whisper encoder on AMX | on by default with AMX-BF16 (`GGML_FA_AMX=0` turns it off) | upstream's encoder flash attention ([#1538](https://github.com/0xShug0/audio.cpp/pull/1538), session option `crisperwhisper.attention`) asks for F32 precision; on the CPU backend the fork builds it at default precision, so the AMX-BF16 tiles take it (without AMX the CPU kernel computes the same either way). The fork also keeps the cross-attention value cache transposed, so the decoder does not copy it on every step. The fork's own options `crisperwhisper.encoder_attention` and `crisperwhisper.encoder_gelu` are gone; use `crisperwhisper.attention=eager` for the explicit graph |
+| Whisper on long recordings | upstream since [#1537](https://github.com/0xShug0/audio.cpp/pull/1537) (`audio_chunk_mode=auto`) | each window starts at the last kept word. The fork's re-decoding of skipped speech and its punctuation guard are no longer carried; see [below](#whisper-on-long-recordings) for what that changes |
+| im2col by output rows | always (CPU) | ggml-cpu's F32/F16 im2col gives each thread a block of output rows instead of a share of the channels of every row, and copies contiguous taps; the output is bit-identical. The im2col of the CosyVoice3 flow's position convolution 550 → 258 ms per pass (Ryzen 9 5950X, 14 threads), about 1 % of the synthesis |
+| `[amx]` line in the log | always | the line saying how many tensors went to the AMX buffer goes through the engine log when one is set up (`--log`, a log file, the C API's log callback), else to stderr as before; same text |
+
+## AMX on by default
+
+A path switches on when the CPU reports it in CPUID leaf 7 (AMX-TILE with AMX-INT8 for the weight buffer; AMX-TILE with
+AMX-BF16 and AVX512-BF16 for the BF16 paths) and, on Linux, the kernel grants the tile state
+(`arch_prctl(ARCH_REQ_XCOMP_PERM, XFEATURE_XTILEDATA)`). The check runs once per process
+(`include/engine/framework/core/amx.h`; `ggml-cpu/fa-amx.h` repeats it, since ggml cannot include framework headers).
+Otherwise the stock path runs and nothing is printed. A switch is off with `0`, `off`, `false`, `no`, `none` or an empty
+value; `1` keeps working as before.
+
+| Path | Switches on with | Turn off | What runs on AMX |
+|---|---|---|---|
+| AMX weight buffer | AMX-INT8 | `AUDIOCPP_AMX_STORES=0` | Q8_0 matrices of `gigaam_asr.weights` (GigaAM v3, v4, Multilingual-v2), `crisperwhisper.weights` (Whisper, CrisperWhisper) and `cosyvoice3.flow.dit.weights` (the CosyVoice3 flow): the stores measured to gain. `AUDIOCPP_AMX_STORES=<store>[,<store>…]` or `all` names the stores as before; `all` is slower for CosyVoice3, whose autoregressive decoder and speech tokenizer run one token at a time. The log says `[amx] <store>: N Q8_0 tensors, … MiB in the AMX buffer` |
+| AMX flash attention | AMX-BF16 | `GGML_FA_AMX=0` | the tiled CPU flash attention (64 or more query rows, F16/F32 K and V, head sizes divisible by 32) of every model that does not ask for F32 attention: the Whisper encoder (the fork asks for default precision there on the CPU backend) and the CosyVoice3 flow DiT. GigaAM asks for F32 and is not affected |
+| AMX Conv1d for HiFT | AMX-BF16 | `AUDIOCPP_HIFT_AMX=0` | the stride-1 convolutions of the HiFT vocoder (CosyVoice3) on the CPU backend; off, they run on upstream's direct F32 kernel (`cosyvoice3.conv1d_direct`) |
+| every AMX path | | `AUDIOCPP_AMX=0` | |
+
+The AMX paths are CPU-only: other backends never take them. `GGML_ROPE_MEMO` stays opt-in: it is not an AMX path, it keeps
+per-thread rows that grow with the number of positions, and it gains only in DiT models.
+
+**Quality with and without AMX** (FLEURS test, the same 300 random utterances per language for every row; Whisper's text
+normalizers and corpus WER as in transcribe.cpp's FLEURS scoring; offline; 16 threads):
+
+| Model | Test set | WER with AMX (default) | WER with `AUDIOCPP_AMX=0` | Texts that differ | Words that differ |
+|---|---|---|---|---|---|
+| GigaAM-v4 e2e, Q8_0 | Russian, 300 | 4.69 % | 4.68 % | 10 of 300 | 13 of 5936 |
+| GigaAM-v4 e2e, Q8_0 | English, 300 | 4.86 % | 4.85 % | 17 of 300 | 22 of 6494 |
+| Whisper large-v3-turbo q8_0, `language=en` | English, 300 | 4.08 % | 4.12 % | 5 of 300 | 9 of 6502 |
+
+GigaAM F16 has no AMX path (its attention asks for F32), so its texts do not change. On the full FLEURS test sets the
+GigaAM numbers are in [the GigaAM-v4 section](#long-audio) (Q8_0 4.34 / 4.86 % with AMX, 4.36 / 4.92 % without).
+
+**Speed with and without AMX** (Xeon Gold 5412U, the machine otherwise idle, whole process with model load, median of 3):
+
+| | AMX (default) | `AUDIOCPP_AMX=0` | |
+|---|---|---|---|
+| GigaAM-v4 Q8_0, 40 min English podcast, 24 threads | 13.98 s | 23.20 s | ×1.66 |
+| GigaAM-v4 Q8_0, 5 min Russian, streaming at 320 ms, 16 threads | 6.24 s | 7.59 s | ×1.22 |
+| Whisper large-v3-turbo q8_0, 5 min Russian, 16 threads | 17.36 s | 34.67 s | ×2.00 |
+| Same, this build, server, whole request¹ | 17.05 s | 34.87 s | ×2.05 |
+
+¹ Since the 6f2aa49 rebase, measured on the server the way a client calls it (`/v1/audio/transcriptions/details`, HTTP request
+with upload), the machine quiet but not idle; median of 3 (2 for the switched-off rows). With only `GGML_FA_AMX=0` (Q8_0 weights still on AMX-INT8)
+19.35 s.
+
+**Sound.** CosyVoice3 with AMX is exactly what the explicit variables gave before (`AUDIOCPP_AMX_STORES=cosyvoice3.flow.dit.weights`,
+`GGML_FA_AMX=1`, `AUDIOCPP_HIFT_AMX=1`, plus `GGML_ROPE_MEMO=1`): the same WAV byte for byte. Against `AUDIOCPP_AMX=0` it is
+another rendering of the same phrase (same length; the flow runs on Q8_0 AMX tiles and BF16 attention and the vocoder on
+BF16, so the waveforms do not line up sample by sample). The HiFT path alone changes the phase of the vocoder's sine source
+(correlation 0.5–0.7 against the F32 path, log-mel L1 0.14–0.19) for a small gain over the direct F32 kernel (the time outside
+the flow and the language model, vocoder included, 0.64 → 0.56 s per request on 4 threads); `AUDIOCPP_HIFT_AMX=0` keeps the F32 vocoder with the rest of AMX on. GigaEdge TTS is F32 and
+takes no AMX path: its output is byte-identical with AMX on and off.
+
+On a CPU without AMX (Ryzen 9 5950X, AVX2, 14 threads) nothing switches on, and the texts and times are those of the previous
+build: GigaAM-v4 offline (10 min, Q8_0 and F16) and streaming (5 min, 320 ms), Whisper large-v3-turbo (5 min) and GigaEdge
+TTS give byte-identical output; GigaAM Q8_0 10.09 → 10.06 s, F16 8.23 → 8.29 s (12 interleaved pairs), Whisper 51.79 → 51.75 s.
+
+## GigaEdge TTS
+
+**Faster than the vendor SDK, with the same sound.** 1.6–3× faster than the SDK on 1–4 threads of a Xeon, 1.4–2.5× on
+an AVX2-only Ryzen, and in real time on one core with 1 GB. Docs: [docs/models/gigaedge_tts.md](docs/models/gigaedge_tts.md).
+
+- Port of the GigaEdge TTS checkpoint (Russian VITS with BERT prosody features, two fixed voices, MIT): the whole acoustic
+  path on ggml (BERT, text encoder, duration predictor, flow and the HiFi-GAN decoder in the SDK's streaming windows) and the
+  SDK's text stage (normalization, stress, homographs; MIT, attributed in `THIRD_PARTY_NOTICES.md`) with its three text
+  networks on ggml. Upstream since [#1488](https://github.com/0xShug0/audio.cpp/pull/1488); the kernel is chosen with the session option
+  `gigaedge_tts.conv1d_direct` (`auto`, `off`, `scalar`, `avx2`, `avx512`).
+- Memory (upstream since [#1514](https://github.com/0xShug0/audio.cpp/pull/1514)): the graphs cached per text length are capped (8 per cache, 24 for the duration
+  predictor, 16 for the text networks), so a long session no longer grows with every new length: one session over
+  1322 requests (Ryzen 9 5950X, 4 threads), peak RSS 3419 MB before, 749 MB after, the same audio byte for byte and the
+  same speed.
+- Parity with the vendor SDK: durations 2228/2228 per voice, audio correlation ≥ 0.999998 end to end on 24 phrases; the text
+  stage gives the same stressed text on 462/462 sentences without its networks and 445/462 with them (the rest are homograph
+  decisions near the 0.9 threshold, where the SDK's own int8 ONNX build is not stable).
+- The two share-alike (CC BY-SA) dictionaries of the SDK (`yo.dict`, `morph.dict`) are never embedded in GGUF; the runtime reads
+  them from the downloaded model folder (`text_data_path`). Without them 4/462 sentences differ (no «ё», weaker numeral agreement).
+- Stress can be forced in the input with `+` before the stressed vowel, as in the SDK.
+- GPUs: runs on CUDA (RTX 5060 Ti) and Metal (Apple M1) with the default `gigaedge_tts.conv1d_direct=auto`, which keeps
+  the ggml graphs there (the direct kernel is CPU-only); forcing a CPU kernel on a GPU session is an error, not a crash.
+  The audio differs from the CPU's by float rounding (CUDA: correlation 0.9999; one noise-free phrase of the second voice
+  came out one frame longer).
+
+Speed, 71.5 s of audio (12 phrases, the second pass in one process), real-time factor = time to synthesize / audio
+length, lower is better. Xeon Gold 5412U (AVX-512; AMX unused: everything is F32), the machine otherwise idle; AMD Ryzen 9
+5950X (AVX2 only, no AVX-512, a virtual machine on a shared host, 14 cores, so 12 threads instead of 16). No GPU.
+
+| threads | Xeon: this port | Xeon: vendor SDK (ONNX Runtime) | Xeon: before the direct convolution | Ryzen (AVX2): this port | Ryzen: vendor SDK |
+|---|---|---|---|---|---|
+| 1 | **0.080** | 0.128 | 0.48 | **0.108** | 0.147 |
+| 2 | **0.048** | 0.102 | 0.29 | **0.062** | 0.106 |
+| 4 | **0.031** | 0.090 | 0.27 | **0.039** | 0.097 |
+| 16 (Ryzen: 12) | **0.020** | 0.34–0.41 | 0.21 | **0.030** | 0.224 |
+| 1 core, 1 GB limit | **0.083** | 0.129 | 0.48 | **0.108** | 0.149 |
+
+Peak RSS 0.50 GB (SDK 0.48–0.54 GB). The sound is the SDK's: 2228 of 2228 durations equal per voice, end to end
+correlation ≥ 0.999998 on 24 phrases.
+
+**The trap that made it slow.** Before, 97 % of the time was the flow and the HiFi-GAN decoder: narrow (8–64 channel)
+dilated 1-D convolutions over thousands of samples. `ggml_conv_1d` is im2col + matrix multiply, and here the cost was not
+the arithmetic but the copies (im2col, the pads of the streaming states) and ggml-cpu's fallback for F32 matrix products:
+the fast GEMM (tinyBLAS) only takes them when `IC × kernel` is a multiple of 16 (8 with AVX2) and the output length a
+multiple of 4; otherwise every output element is its own short `ggml_vec_dot_f32` call. Profile before (1 thread): im2col
+25 %, `ggml_vec_dot_f32` 22.5 %, tinyBLAS 15.5 %, pad 10 %. These convolutions now run through a direct kernel (register
+tiles, the streaming states and pads read while gathering a tile, activations, bias and residual fused into the store, the
+upsampling ConvTranspose1d in polyphase form), and the WaveNet gate of the flow (tanh · sigmoid) is one vectorized op;
+the kernel now takes about half of the time at close to the FMA peak. Against the onnxruntime replay of the SDK the
+durations stay 2228/2228 per voice and the audio differs by relative L2 ≤ 4e-5. If `ggml_compute_forward_im2col_f32`,
+`ggml_compute_forward_pad_f32` and `ggml_vec_dot_f32` top a CPU profile of another model, it is the same trap; the
+`hifigan`, `bigvgan` and `vocos` vocoders of the framework still take that path. Details:
+[docs/models/gigaedge_tts.md](docs/models/gigaedge_tts.md#why-narrow-1-d-convolutions-were-slow-the-im2col-trap).
+
+## GigaAM-v4
+
+[ai-sage/GigaAM-v4](https://huggingface.co/ai-sage/GigaAM-v4) (Russian + English, MIT) runs in upstream since
+[#1434](https://github.com/0xShug0/audio.cpp/pull/1434) and [#1440](https://github.com/0xShug0/audio.cpp/pull/1440) (full
+context, the `rnnt` revision, one head per session), with streaming since
+[#1473](https://github.com/0xShug0/audio.cpp/pull/1473). The fork adds the rest of what the checkpoint's own
+`modeling_gigaam.py` can do, each part checked against it; the same code serves Multilingual-v2
+([#1475](https://github.com/0xShug0/audio.cpp/pull/1475)), whose Zapformer encoder has the same layers plus language
+conditioning. Ready GGUFs:
+[amx-community/GigaAM-v4-GGUF](https://huggingface.co/amx-community/GigaAM-v4-GGUF) (`rnnt` and `ctc`, F16 and Q8_0, and
+GigaAM's VAD).
+
+| What | How | Notes |
+|---|---|---|
+| Streaming (upstream since #1473) | `--mode streaming`, `gigaam_asr.future_context_ms=160\|320\|640` (default 640) | the checkpoint's own chunked mode (`GigaAMStreaming`); see below |
+| Word timestamps (streaming: upstream since #1473) | `return_timestamps=true`; `timestamp_unit=token` for tokens (fork) | offline and streaming; from the decoder's emission frames |
+| Word confidence | in the words of the result | geometric mean of the token probabilities; below 0.5 more than half of the words are wrong |
+| End of phrase (upstream since #1473) | `endpoint_silence_ms` with `gigaam_asr.vad_model_path` (bundled Silero) | streaming: decodes the rest at once, reports voice activity and `speech_segments` |
+| Both heads | `gigaam_asr.head=both` | e2e transcript plus raw text and words from one encoder pass |
+| `ctc` revision | the CTC GGUFs | offline and streaming |
+| Hotwords | `hotwords="Kubernetes, PostgreSQL"`, `hotwords_score` (default 2); the server's `prompt` | RNN-T heads; bonus-only automaton as in parakeet_tdt |
+| GigaAM's own VAD | `gigaam-v4-vad.gguf` in `gigaam_asr.vad_model_path`, `audio_chunk_mode=vad` | long audio segmented exactly as `transcribe_longform` |
+| Beam search (fork-only, not in the reference) | `beam_size=4` (default 1 = greedy, as the reference) | RNN-T heads, offline and chunked offline; works with hotwords, timestamps and confidence |
+| Decoder threads | `GIGAAM_ASR_DECODER_THREADS=<n>` | builds the RNN-T decoder plans on n threads (default: the session's threads, as upstream) |
+| Long-form chunks | `audio_chunk_duration_sec` up to 30 s (v4 and Multilingual-v2 default 30, v3 25) | as the checkpoints |
+| Chunked offline | `future_context_ms` in an offline session | as `transcribe(future_context_ms=...)` |
+| Any input (upstream since #1473) | any sample rate and channel count | streaming resampler, sample for sample the offline one |
+| RoPE as the checkpoint | always | cos/sin rounded to F16 as the checkpoint stores them, applied in one CPU node; the encoder with F32 weights moves from relative L2 1.2–1.5e-4 to 1–4e-6 of PyTorch |
+| Server | `/v1/audio/transcriptions/details` with `stream=true`, `/v1/audio/transcriptions/live/details` (upstream since #1477) | words with confidence (`options={"return_timestamps":"true"}`), voice activity and segments as SSE events; `chunking_strategy={"type":"server_vad","silence_duration_ms":N}` sets the end of phrase |
+
+Verified on CPU (Xeon Gold 5412U with AVX-512 and AMX, Ryzen 9 5950X with AVX2) and on two GPUs, where the AMX paths do
+not apply:
+
+- **CUDA** (RTX 5060 Ti, CUDA 13.3, Linux; upstream code with #1497): against the CPU backend of the same build, F16
+  streaming at 160 and 640 ms with word timestamps gives the same words on 13 of 13 clips; F16 offline differs in 1–3
+  words of about 1,090, Q8_0 offline in 4–5 (the quantized matmul rounds differently on the GPU).
+- **Metal** (Apple M1, Q8_0, this fork): streaming at 160 / 320 / 640 ms and offline give the same words as the x86 CPU
+  (punctuation and case may differ in a few places); real-time factor 0.135 / 0.10 / 0.08 streaming and 0.05 offline.
+
+### Streaming
+
+GigaAM-v4 is trained for both full context and chunked streaming. The audio is cut into encoder chunks of 160, 320 or
+640 ms, attention sees its own chunk plus 1.28 s of history, the convolutions see nothing past the chunk, and each chunk
+is recognized as soon as its audio has arrived. Every cache (frontend convolutions, per-layer keys, values and
+convolution history) lives in the graph, so a stream costs one small graph per chunk.
+
+```bash
+audiocpp_cli --task asr --family gigaam_asr --mode streaming \
+  --model gigaam-v4-rnnt-q8_0.gguf --session-option gigaam_asr.future_context_ms=160 \
+  --request-option return_timestamps=true --backend cpu --threads 4 --audio speech.wav   # --audio - reads PCM from stdin
+```
+
+A word is published once the next one has started, as `GigaAMStreaming(word_timestamps=True)` does. With
+`endpoint_silence_ms` the rest of the chunk is decoded at once after a pause and the next speech starts a fresh stream.
+
+**Parity** (PyTorch fp32, F16 GGUF): RNN-T streaming text byte-identical on 48 of 48 runs (8 recordings, 2 s to 5 min,
+Russian and English, 160/320/640 ms, both heads) and the same for packets of 7 ms to 60 s; word timestamps equal to the
+sample on 24 of 24; endpoint segments equal `GigaAMStreaming` on each stretch; stream word timestamps do not drift from
+offline ones over 42 s (at most 141 samples). CTC: streaming 12 of 12, its words 8 of 8, chunked offline 8 of 8, full
+context 5 of 6 (the 6th differs in a syllable cut off at the end of the file; equal with F32 weights). On an AVX2-only CPU
+47 of the 48 RNN-T texts are byte-identical; the 48th (5 min, 640 ms, e2e) drops one «и». Q8_0 changes 0.3–1.6 % of the
+words of the 5 min recording. Streaming against full context on that recording: 4–6 % of the words differ, mostly
+endings and short words.
+
+**Numbers** (Xeon Gold 5412U, 45 s of speech, median time per encoder chunk, decoding included; in brackets the
+real-time factor with Q8_0 + AMX):
+
+| chunk | threads | F16 | Q8_0 | Q8_0 + AMX |
+|---|---|---|---|---|
+| 160 ms | 1 | 45 ms | 33 ms | 25 ms (0.16) |
+| 160 ms | 4 | 15 ms | 10 ms | 8 ms (0.05) |
+| 320 ms | 1 | 60 ms | 47 ms | 30 ms (0.10) |
+| 320 ms | 4 | 18 ms | 15 ms | 10 ms (0.03) |
+| 640 ms | 1 | 91 ms | 85 ms | 39 ms (0.06) |
+| 640 ms | 4 | 28 ms | 24 ms | 13 ms (0.02) |
+
+- One vCPU limited to 1 GB (cgroup quota, one core): Q8_0 + AMX keeps up with 160 ms chunks with 5× headroom (p99 30 ms per
+  160 ms), peak RSS 0.31 GB (F16: 0.49 GB, p99 57 ms). Full-context decoding of the same 45 s on one thread takes 2.6 s
+  (RTF 0.06), so 640 ms streaming costs about the same as offline and 160 ms about 2.7×.
+- **Latency**, end of a phrase to its complete text, 4 threads, Q8_0 + AMX, 20 ms packets: about 0.11 s with 160 and
+  320 ms chunks; with 640 ms 0.26–0.44 s, because the model often emits the last syllable only with the next chunk (the
+  same in PyTorch); with `endpoint_silence_ms=300` that drops to 0.15–0.26 s. (An earlier version of this README said
+  0.9–1.05 s for 640 ms: the streaming policy asked for packets of a whole chunk, so every chunk waited for the next
+  packet. It now asks for 20 ms packets.)
+- For scale, T-one (t-tech streaming CTC for Russian, 71M, 300 ms chunks, onnxruntime, greedy decoding) on the same
+  machine: 30 ms per chunk on one thread (RTF 0.10), 0.7–0.9 s from the end of a phrase to its text (it publishes a phrase
+  at the pause), 0.57 GB RSS.
+- **End of phrase, which VAD** (WER, 320 ms chunks, 500 ms endpoints): the streaming Silero VAD 5.85 % on an hour of
+  Golos commands and 7.00 % on two hours of English tech podcasts (e2e), GigaAM's VAD 6.03 and 7.23 %; one stream without
+  endpoints 7.13 % on Golos. Use Silero for endpoints.
+
+### Long audio
+
+GigaAM-v4's own VAD (`gigaam-v4-vad.gguf`, converted with `tools/gguf/gigaam_asr_convert.py --vad`) makes
+`audio_chunk_mode=vad` the same as `transcribe_longform`: segment boundaries equal on 1244 of 1244 segments.
+
+```bash
+audiocpp_cli --task asr --family gigaam_asr --model gigaam-v4-rnnt-q8_0.gguf \
+  --session-option gigaam_asr.vad_model_path=gigaam-v4-vad.gguf --request-option audio_chunk_mode=vad \
+  --backend cpu --threads 8 --audio long.wav --text-out out.txt
+```
+
+WER (F16; two hours of English tech podcasts with manual transcripts, an hour of Golos crowd commands glued into 5 min
+files):
+
+| | podcasts, e2e | podcasts, raw | Golos, raw |
+|---|---|---|---|
+| fixed chunks of 25 s at quiet points (upstream default) | 6.18 % | 5.63 % | 6.47 % |
+| the same with 30 s | 6.02 % | 5.67 % | 6.42 % |
+| Silero VAD with `transcribe_longform`'s settings | 5.97 % | 5.65 % | 5.18 % |
+| **GigaAM's VAD** | **5.93 %** | **5.65 %** | **4.82 %** |
+| PyTorch `transcribe_longform` (reference) | 5.92 % | 5.65 % | 4.82 % |
+
+**FLEURS test** (short clips, offline, e2e head; 775 Russian and 647 English utterances, the dataset's normalized
+transcriptions, Whisper's text normalizers, corpus WER as in transcribe.cpp's FLEURS scoring):
+
+| | Russian | English |
+|---|---|---|
+| this fork, F16 | 4.34 % | 4.92 % |
+| this fork, Q8_0 + AMX | 4.34 % | 4.86 % |
+| this fork, Q8_0 without AMX | 4.36 % | 4.92 % |
+| PyTorch `modeling_gigaam.py` (as reported in the GigaAM-v4 pull request of transcribe.cpp) | 4.34 % | 4.92 % |
+| GigaAM-v3 e2e (same source) | 5.38 % | — |
+
+The AMX weight buffer computes the same Q8_0 products on AMX-INT8 tiles in another order; it changes 21 of 775 Russian and 36 of 647
+English texts against the same Q8_0 without AMX, at the same WER.
+
+- **Hotwords**: twelve show and guest names on the podcasts raised the correctly written occurrences of the most frequent
+  ones (3 → 6 of 6, 12 → 15 of 17, 40 → 43 of 44) while the WER stayed the same (6.02 → 5.98 %, raw 5.67 → 5.64 %).
+- **Confidence**: on a 40 min podcast the median word confidence is 0.96 for correct words and 0.82 for wrong ones; 53 %
+  of the words below 0.5 are wrong, against 2.3 % overall.
+- **Beam search** (fork-only: the checkpoint's own code decodes greedily, and so does this fork unless asked): with 4 beams
+  the WER on the podcasts drops from 5.93 to 5.46 % (e2e) and from 5.65 to 5.53 % (raw), mostly short words the greedy
+  search drops; on Golos it is 4.98 against 4.82 %. Together with the hotwords 99 of the 106 occurrences of the twelve
+  names are written correctly (greedy 75, hotwords alone 90, beam alone 79), WER 5.53 %. The words are the same as from
+  a PyTorch beam search of the same kind. `beam_size` is declared in this repository's `model_specs/gigaam_asr.json`, not
+  in the specs embedded in the published GGUFs (they stay loadable by upstream): use a deployment build
+  (`-DAUDIOCPP_DEPLOYMENT_BUILD=ON`, built-in specs), run from a directory with `model_specs/`, or pass
+  `--model-spec-override`.
+
+**Long audio speed** (40 min English podcast, Xeon Gold 5412U, 24 threads, wall time with model load, best of 2):
+
+| | Q8_0 + AMX | F16, no AMX |
+|---|---|---|
+| fixed 30 s chunks at quiet points | 14.4 s | — |
+| GigaAM's VAD | 16.2 s | 24.1 s |
+| GigaAM's VAD + 4 beams | 24.3 s | 31.5 s |
+| GigaAM's VAD + hotwords / + hotwords and 4 beams | 16.8 / 29.0 s | — |
+| Silero VAD | 24.3 s | — |
+
+The F16 texts are byte-identical on this machine and on a Ryzen 9 5950X (AVX2), greedy and beam.
+
+### Multilingual-v2 with the AMX paths
+
+[Multilingual-v2](https://huggingface.co/ai-sage/GigaAM-Multilingual-v2) (upstream since #1475) takes the same AMX weight
+buffer (store `gigaam_asr.weights`, on by default): its 234 Q8_0 matrices (861 MiB) go there. FLEURS Russian, 300 random
+test utterances, Q8_0, 8 threads (a rough run on a shared machine, not a quiet benchmark):
+
+| | WER without AMX | WER with AMX | time without / with AMX |
+|---|---|---|---|
+| offline | 3.96 % | 3.98 % | 221 s / 116 s (×1.9) |
+| streaming, 320 ms | 5.15 % | 5.16 % | 453 s / 279 s (×1.6) |
+
+AMX changes 11 and 9 of the 300 texts. The checkpoint's F16 RoPE tables (fork-only) change 8 and 9 of the 300 texts
+against upstream at the same WER (upstream: 3.96 and 5.18 %).
+
+**Known gaps.** No GPU testing; beam search only offline and over RNN-T heads; GigaAM's VAD is not a streaming model (for endpoints it rescans the last
+seconds every 160 ms and is slightly worse than Silero); the multilingual and emotion checkpoints are not covered.
+
+## Whisper on long recordings
+
+**Upstream now.** Long recordings run on upstream's seek ([#1537](https://github.com/0xShug0/audio.cpp/pull/1537), `audio_chunk_mode=auto`,
+the default): each window starts where the last word kept from the previous window ends, so a window that stops early no
+longer throws away the rest of its audio. The fixed 26 s hop of the old code silently dropped 7.0 % of the words of a
+50 min Russian talk show and 2.4 % of a 98 min Russian podcast. The fork used to add two things on top of seek: decoding
+again a stretch of speech the decoder jumped over (retries) and a punctuation guard (a window after 40 words without
+punctuation was decoded without the previous-text prompt). Upstream took seek without them, and this rebase follows
+upstream: neither is carried any more.
+
+**What that changes.** Lost words: words in runs of at least 8 consecutive words that a reference has and the transcript does
+not (case, punctuation and ё/е ignored); references: GigaAM-v4 for the 50 min file and the 8 min video, the show's own
+transcript for The Bike Shed episode 428. "No punctuation": the longest run of words without any punctuation mark. Server
+path, explicit language, 16 threads, Xeon Gold 5412U, AMX on:
+
+| Recording | previous fork (seek + retries + guard), turbo | this build, turbo | this build, TheWhisper large-v3-turbo |
+|---|---|---|---|
+| 50 min Russian talk show with news inserts: lost (places) | 0 | 180 (5) | **0** |
+| same: no punctuation, words | 85 | 22 | 24 |
+| The Bike Shed 428 (36 min English podcast): lost (places) | 35 (1) | 56 (2) | **0** |
+| same: no punctuation, words | 136 | 560 | 90 |
+| 8 min English video: lost | 0 | 0 | 0 |
+
+- With turbo, seek alone loses speech again where a window ends right after a news insert or a voice-over on music, the
+  places the retries were made for. It is not the AMX arithmetic: with `AUDIOCPP_AMX=0` turbo loses the same 180 words in the
+  same 5 places and 56 on the podcast. On upstream's own CrisperWhisper 2.0 model seek alone lost nothing on these files.
+- Without the guard, turbo falls into a lower-case style without punctuation for long stretches of the podcast (560 words in a
+  row).
+- **TheWhisper large-v3-turbo** (TheStage AI's fine-tune of turbo, CC BY 4.0, package `thewhisper_large_v3_turbo_q8_0`) needs
+  neither: no lost runs and no loops on all three files, punctuation kept, and none of turbo's stock lines (the Russian
+  subtitle-credit and "to be continued" lines that turbo writes on music and at the end) on 11 recordings; its own habit is to
+  repeat a short word two or three times at the very end. It writes a bit more verbatim text (fillers, repeated words). This
+  is the model we recommend for long recordings on the CPU.
+- The retries are kept on a branch for a possible opt-in later; on these files they bring turbo back to 8 lost words (one
+  place) on the 50 min file and 0 on the podcast, but they cost time and decode closing music into extra lines.
+
+**Known gaps.** Whisper still writes junk on music and at the very end of a recording, and word timestamps of such a tail can
+reach past the end of the audio (into the padded last window). Repetition loops longer than 24 tokens are not caught by the
+decoder; none occurred on these files.
+
+## Numbers (Xeon Gold 5412U, 24 threads, recognition time without model load)
+
+| GigaAM | 50 min Russian talk | 97 min Russian podcast |
+|---|---|---|
+| v3, Q8_0 + AMX | 20.5 s (147× real time) | 39.9 s (146×) |
+| **v4, Q8_0 + AMX** | **19.1 s (158×)** | **36.9 s (159×)** |
+| v4, F16, no AMX | 29.0 s (103×) | 56.9 s (102×) |
+
+- Since the 6f2aa49 rebase (upstream now has the Whisper encoder, plain checkpoints and seek): GigaAM-v4 (Q8_0 and F16, offline
+  and streaming, CTC, both heads, Multilingual-v2, AMX on and off), GigaEdge TTS and CosyVoice3 (AMX on and off) give the same
+  output byte for byte as the previous `amx` on the Xeon and on the Ryzen. Whisper large-v3-turbo and TheWhisper large-v3-turbo give
+  the same texts as before on short clips; on the Xeon with `AUDIOCPP_AMX=0` they equal plain upstream. Server, 5 min Russian,
+  16 threads, quiet machine, median of 3: previous fork build 17.47 s, this build turbo 17.05 s, TheWhisper 17.58 s; 50 min
+  Russian talk show with news inserts: previous build (turbo, retries) 225.3 s, this build with TheWhisper 171.7 s (107 windows
+  instead of 166).
+- Since the 17765ca rebase: not re-measured. Against the previous `amx` (dd52d2f1) the outputs are the same byte for byte:
+  GigaAM-v4 (Q8_0 and F16, offline and streaming, CTC, both heads, Multilingual-v2, AMX on and off), Whisper large-v3-turbo
+  and TheWhisper large-v3-turbo on the CPU (AMX on and off), GigaEdge TTS, CosyVoice3 (AMX on and off) and the C API, on the
+  Xeon and on the Ryzen; on CUDA the Whisper texts equal the previous build's with `encoder_gelu=exact`.
+- Since the 45773b1 rebase (same texts and audio as the previous `amx`, 602172b9): Xeon Gold 5412U otherwise idle, whole
+  process with model load, median of 3, previous → this build: GigaAM-v4 Q8_0, 40 min English podcast, 24 threads 14.10 →
+  14.09 s, F16 22.26 → 22.02 s; 5 min of Russian streaming at 320 ms on 16 threads 6.34 → 6.27 s; Whisper large-v3-turbo
+  q8_0, 5 min, 16 threads 17.26 → 17.33 s.
+- Since the 9c105c0 rebase (same texts): the RoPE tables run as one CPU node instead of seven ggml nodes. 40 min English podcast, 24 threads, whole process with model load, median of 3: Q8_0 + AMX 19.1 → 13.7 s (encoder
+  16.0 → 10.9 s), F16 26.1 → 21.2 s; a 45 s stream at 320 ms on 16 threads 1.45 → 1.14 s. The numbers in the table above
+  are from earlier builds.
+- The RNN-T decoder keeps the session's thread count again, as upstream (the fork had built its plans on `min(4, threads)`;
+  `GIGAAM_ASR_DECODER_THREADS=<n>` still does that by hand). Same texts; 40 min podcast offline within 1 % on 4, 16 and
+  24 threads (16.55 → 16.14 s, 13.86 → 13.98 s on 16 and 24), 5 min of streaming 15–18 % faster on 16 and 24 threads
+  (160 ms: 12.71 → 10.48 s and 13.05 → 10.88 s; 320 ms: 7.45 → 6.24 s and 7.48 → 6.31 s).
+- GigaAM-v4 parity: with F16 weights the text matches the PyTorch reference (`modeling_gigaam.py`, `ai-sage/GigaAM-v4@rnnt`)
+  byte for byte on 134 of 134 chunks of the 50-minute recording and on 260 of 262 chunks of the 97-minute one (the other two
+  differ in punctuation only); Q8_0 changes 0.3–0.5 % of the words.
+- CosyVoice3 (one Russian sentence, 16 threads): 10.5–15.2 s with the AMX paths on, 28.2–31.8 s with them off; the output is
+  deterministic and byte-identical to the same patches on an older upstream.
+
+## Build
+
+```bash
+cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release -DENGINE_ENABLE_NATIVE_CPU=ON
+cmake --build build --target audiocpp_cli audiocpp_server
+./build/bin/audiocpp_server --config server.json   # AMX paths switch on by themselves; AUDIOCPP_AMX=0 turns them off
+```
+
+`ENGINE_ENABLE_NATIVE_CPU=ON` builds for the CPU it runs on. For one binary for any x86-64 CPU use
+`-DENGINE_ENABLE_CPU_ALL_VARIANTS=ON` (ggml picks its CPU kernels at start-up; the AMX checks run as above). Checked with GigaAM-v4 and Whisper on 5 min of
+Russian speech. On the Ryzen this build loads ggml's `haswell` kernels, nothing switches on, and the texts match the native
+build. On the Xeon it loads `sapphirerapids`, and the AMX weight buffer and the AMX flash attention switch on: the Whisper
+encoder takes 13.1 s, as in the native build, against 35.0 s with `AUDIOCPP_AMX=0`. The texts differ from the native build's
+in 0–4 words of 733–747, because the kernels are compiled with other flags.
+
+## How this was made
+
+Built with [Claude Code](https://claude.com/claude-code) (Claude Opus 5.5). I don't review the C++ line by line; I trust
+measurements: outputs are checked against reference implementations and every change goes through parity and speed runs
+on real audio. I use this daily for my own voice assistant. Issues and pull requests are welcome; changes that are useful
+beyond AMX are offered upstream.
+
+Upstream license: Apache-2.0 (see `LICENSE`). Files changed by the fork carry `fork patch:` comments.
+
+---
+
 # audio.cpp
 <a href="https://trendshift.io/repositories/64983?utm_source=repository-badge&amp;utm_medium=badge&amp;utm_campaign=badge-repository-64983" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/repositories/64983" alt="0xShug0%2Faudio.cpp | Trendshift" width="250" height="55"/></a>
 [![0xShug0/audio.cpp | Trendshift](https://trendshift.io/api/badge/trendshift/repositories/64983/daily?language=C%2B%2B)](https://trendshift.io/repositories/64983?utm_source=trendshift-badge&utm_medium=badge&utm_campaign=badge-trendshift-64983)
