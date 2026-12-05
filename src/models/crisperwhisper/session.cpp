@@ -147,7 +147,11 @@ private:
         }
         reset();
         start_time_ = std::chrono::steady_clock::now();
-        language_ = runtime::find_option(request.options, {"language"}).value_or("en");
+        // Fork default: detect the language when the request names none (upstream keeps English).
+        language_ = runtime::find_option(request.options, {"language"}).value_or("auto");
+        if (language_.empty()) {
+            language_ = "auto";
+        }
         transcription_mode_ = runtime::find_option(request.options, {"transcription_mode"}).value_or("verbatim");
         transcript_ = request.text_input ? io::trim_ascii_whitespace(request.text_input->text) : "";
         if ((transcription_mode_ == "verbatimize" || task_ == runtime::VoiceTaskKind::Alignment) && transcript_.empty()) {
