@@ -166,7 +166,7 @@
         "required": false,
         "type": "string",
         "description": "Audio language code, or auto to detect it from the first window.",
-        "default": "en"
+        "default": "auto"
       },
       {
         "name": "transcription_mode",
