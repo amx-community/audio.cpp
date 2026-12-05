@@ -180,6 +180,13 @@ On the CPU backend the encoder GELUs use the vectorized approximate erf
 (`ggml_gelu_erf_approx`) instead of the scalar `erff` loop; other backends,
 which have no kernel for it, keep exact erf.
 
+In this fork, on a CPU with AMX, the encoder's flash attention runs on AMX-BF16
+tiles and the Q8_0 matrices on AMX-INT8 (`GGML_FA_AMX=0`, `AUDIOCPP_AMX_STORES=0`
+or `AUDIOCPP_AMX=0` turn them off). Each window's log line reports `encoder_ms`,
+`decoder_ms` and `decoder_steps`; request totals are in the timing log
+(`crisperwhisper.encoder_ms`, `crisperwhisper.decoder_ms`,
+`crisperwhisper.decoder_steps`).
+
 ## Session Options (use with `--session-option`)
 
 | Option | Default | Meaning |
