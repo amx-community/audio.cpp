@@ -1,7 +1,9 @@
 #include "engine/community_models/gigaedge_tts/acoustic.h"
 
+#include "engine/framework/core/amx.h"
 #include "engine/framework/core/backend_weight_store.h"
 #include "engine/framework/debug/profiler.h"
+#include "engine/framework/debug/trace.h"
 #include "engine/framework/modules/optimizations/conv1d_direct.h"
 #include "engine/framework/runtime/cache_slots.h"
 #include "engine/framework/sampling/noise.h"
@@ -19,6 +21,7 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -26,6 +29,15 @@
 
 namespace engine::models::gigaedge_tts {
 namespace {
+
+// The [amx] lines go to the engine log when one is set up, else to stderr (as the AMX weight stores do).
+void amx_note(const std::string & line) {
+    if (debug::log_enabled()) {
+        debug::log_message(debug::LogLevel::Info, line);
+    } else {
+        std::fprintf(stderr, "%s\n", line.c_str());
+    }
+}
 
 constexpr int64_t kBertWindow = 511;
 constexpr int64_t kBertSize = 768;
@@ -296,6 +308,7 @@ struct GigaEdgeAcoustic::State {
         int64_t out_channels = 0;
         int64_t in_channels = 0;
         int64_t kernel = 0;
+        bool amx = false; // weight packed by pack_weight_amx (BF16), run on AMX tiles
     };
     std::unordered_map<std::string, PackedConv> packed;
     // The parameters of the graph in construction, read by its conv1d_direct ops when it runs; the graph takes them.
@@ -406,6 +419,7 @@ struct GigaEdgeAcoustic::State {
         p.pre_slope = pre_slope;
         p.post_slope = post_slope;
         p.isa = direct_isa;
+        p.amx = pc.amx;
         conv_params.push_back(p);
         return modules::conv1d_direct::conv(g, x, state, pc.weight, bias ? w(prefix + ".bias") : nullptr, residual,
                                             &conv_params.back());
@@ -949,7 +963,7 @@ struct GigaEdgeAcoustic::State {
 };
 
 GigaEdgeAcoustic::GigaEdgeAcoustic(std::shared_ptr<const GigaEdgeTtsAssets> assets, core::BackendConfig backend,
-                                   modules::conv1d_direct::Policy conv1d_direct)
+                                   modules::conv1d_direct::Policy conv1d_direct, std::optional<bool> conv1d_amx)
     : state_(std::make_unique<State>()) {
     auto & s = *state_;
     s.assets = std::move(assets);
@@ -969,6 +983,24 @@ GigaEdgeAcoustic::GigaEdgeAcoustic(std::shared_ptr<const GigaEdgeTtsAssets> asse
                                  ggml_backend_name(s.backend) + "): " + e.what());
     }
     const bool use_direct = s.direct_isa != modules::conv1d_direct::Isa::Off;
+    // Fork patch, opt-in: the wide flow and decoder convolutions on AMX-BF16 tiles (F32 accumulation): the 16 flow
+    // WaveNet in_layers (192 -> 384, kernel 5) and the decoder convolutions with >= 32 input channels (conv_pre and the
+    // resblocks of the first two stages). The audio is no longer bit-exact with the F32 path (BF16 inputs and weights),
+    // so it is off unless asked for: the session option gigaedge_tts.conv1d_amx=true, or AUDIOCPP_GIGAEDGE_AMX=1 when the
+    // option is not given. AUDIOCPP_GIGAEDGE_AMX=0 and AUDIOCPP_AMX=0 keep it off. It needs the AVX-512 direct kernel and
+    // a CPU with AMX-BF16; without them the F32 path runs and one line says so. The rest stays F32: the text side (its
+    // outputs decide the durations), the flow 1x1 convolutions (AMX gains nothing on their short windows and they carry
+    // much of the error), the transposed convolutions and the narrow decoder tail (16 and 8 channels, conv_post).
+    const auto amx_env = core::amx::env_switch("AUDIOCPP_GIGAEDGE_AMX");
+    const bool amx_requested =
+        amx_env != core::amx::Switch::Off && conv1d_amx.value_or(amx_env == core::amx::Switch::On);
+    const bool use_amx = amx_requested && use_direct && s.direct_isa == modules::conv1d_direct::Isa::Avx512 &&
+                         modules::conv1d_direct::amx_available();
+    if (amx_requested && !use_amx && !core::amx::switched_off()) {
+        amx_note("[amx] gigaedge_tts: conv1d_amx needs a CPU session with AMX-BF16 and the avx512 conv1d_direct kernel; "
+                 "the convolutions stay F32");
+    }
+    int amx_convs = 0;
     auto packable = [](const std::string & name) {
         const auto ends_with = [&](const char * tail) {
             const std::string t(tail);
@@ -1008,6 +1040,20 @@ GigaEdgeAcoustic::GigaEdgeAcoustic(std::shared_ptr<const GigaEdgeTtsAssets> asse
                 pc.out_channels = tensor.shape[0]; // Conv1d [OC, IC, K]
                 pc.in_channels = tensor.shape[1];
                 pc.kernel = tensor.shape[2];
+                const bool flow = prefix.rfind("fl.flow.flows.", 0) == 0;
+                if (use_amx && (flow || prefix.rfind("dc.dec.", 0) == 0) && pc.in_channels >= 32 &&
+                    (!flow || pc.kernel > 1) && modules::conv1d_direct::amx_supported(pc.in_channels, pc.out_channels)) {
+                    const auto bf = modules::conv1d_direct::pack_weight_amx(values.data(), pc.out_channels,
+                                                                            pc.in_channels, pc.kernel);
+                    pc.amx = true;
+                    pc.weight = s.store
+                                    ->make_tensor(core::TensorShape::from_dims({static_cast<int64_t>(bf.size())}),
+                                                  GGML_TYPE_BF16, bf.data(), bf.size() * sizeof(uint16_t))
+                                    .tensor;
+                    s.packed.emplace(prefix, pc);
+                    ++amx_convs;
+                    continue;
+                }
                 packed = modules::conv1d_direct::pack_weight(values.data(), pc.out_channels, pc.in_channels, pc.kernel);
             }
             const auto count = static_cast<int64_t>(packed.size());
@@ -1026,6 +1072,9 @@ GigaEdgeAcoustic::GigaEdgeAcoustic(std::shared_ptr<const GigaEdgeTtsAssets> asse
                                            .tensor);
     }
     s.store->upload();
+    if (amx_convs > 0) {
+        amx_note("[amx] gigaedge_tts: " + std::to_string(amx_convs) + " flow/decoder convolutions on AMX-BF16 (conv1d_amx)");
+    }
     s.gru_text_w = source.require_f32("ft.enc_p.bert_tp.gru.GRU.W");
     s.gru_text_r = source.require_f32("ft.enc_p.bert_tp.gru.GRU.R");
     s.gru_text_b = source.require_f32("ft.enc_p.bert_tp.gru.GRU.B");

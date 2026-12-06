@@ -58,11 +58,13 @@ public:
         if (task_.task != runtime::VoiceTaskKind::Tts) {
             throw std::runtime_error("GigaEdge TTS only supports TTS");
         }
-        // GGUFs converted before conv1d_direct became a session option embed a contract without it; the session parses
-        // its value below.
+        // GGUFs converted before conv1d_direct (or the fork's conv1d_amx) became a session option embed a contract
+        // without it; the session parses their values below.
         auto validation_options = options;
-        if (contract_->session_option_keys.count("gigaedge_tts.conv1d_direct") == 0) {
-            validation_options.options.erase("gigaedge_tts.conv1d_direct");
+        for (const char * key : {"gigaedge_tts.conv1d_direct", "gigaedge_tts.conv1d_amx"}) {
+            if (contract_->session_option_keys.count(key) == 0) {
+                validation_options.options.erase(key);
+            }
         }
         runtime::validate_spec_backed_session_options(validation_options, *contract_, kFamily, "GigaEdge TTS");
         auto conv1d_direct = modules::conv1d_direct::Policy::Auto;
@@ -74,7 +76,11 @@ public:
                                          value + "')");
             }
         }
-        acoustic_ = std::make_unique<GigaEdgeAcoustic>(assets_, options.backend, conv1d_direct);
+        std::optional<bool> conv1d_amx;
+        if (const auto value = session_option(options, "conv1d_amx"); !value.empty()) {
+            conv1d_amx = runtime::parse_bool_option(value, "gigaedge_tts.conv1d_amx");
+        }
+        acoustic_ = std::make_unique<GigaEdgeAcoustic>(assets_, options.backend, conv1d_direct, conv1d_amx);
         text_models_ = std::make_unique<GigaEdgeTextModels>(assets_, options.backend);
         const auto homographs = session_option(options, "homographs");
         frontend_options_.homograph_models = homographs.empty() || homographs == "model";

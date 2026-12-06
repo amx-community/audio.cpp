@@ -90,6 +90,7 @@ pauses between sentences.
 | `homographs` | session | `model` | `rules`: the rules and the prevailing readings only |
 | `text_data_path` | session | none | the directory with `yo.dict` and `morph.dict` (see above) |
 | `conv1d_direct` | session | `auto` | `off`, `scalar`, `avx2`, `avx512`: the convolution kernels (see "What is fast now") |
+| `conv1d_amx` | session | `false` | fork option: the wide flow and decoder convolutions on AMX-BF16 tiles (see "AMX-BF16 option") |
 
 The output is 24 kHz mono.
 
@@ -166,6 +167,26 @@ has AVX2+FMA or AVX-512F (checked at run time); on other backends (the op is a g
 model keeps its `ggml_conv_1d` graphs. `off` keeps those graphs on any CPU; `avx2`, `avx512` or `scalar` force one
 kernel and are rejected on a non-CPU session or a CPU without that kernel. `conv1d_direct_test` compares the op with the
 ggml graph it replaces on 19 shapes, 1 and 4 threads (relative L2 ≤ 4e-7 with each kernel).
+
+### AMX-BF16 option (fork)
+
+`gigaedge_tts.conv1d_amx=true` (or `AUDIOCPP_GIGAEDGE_AMX=1` when the option is not given) runs the widest
+convolutions on Intel AMX-BF16 tiles inside the same `conv1d_direct` op: the 16 WaveNet layers of the flow
+(192 → 384 channels, kernel 5) and the decoder convolutions with at least 32 input channels (`conv_pre` and the
+resblocks of the first two upsampling stages), 53 convolutions in all. The input is gathered as in the F32 kernel and
+rounded to BF16, the weights are packed as BF16 at load, the products are accumulated in F32, and bias, activation and
+residual are applied by the F32 store. The text side (whose outputs decide the durations), the flow 1×1 convolutions,
+the transposed convolutions and the 16- and 8-channel decoder tail stay F32. It needs a CPU session with the `avx512`
+kernel and a CPU with AMX-BF16 (Sapphire Rapids and later); elsewhere the F32 path runs and one `[amx]` line says so.
+`AUDIOCPP_GIGAEDGE_AMX=0` or `AUDIOCPP_AMX=0` keep it off. The result does not depend on the number of threads.
+
+It is off by default because the audio is no longer bit-exact. Against the F32 path (63 paragraphs, 27 min of speech,
+voice_1): the same duration of every paragraph, waveform relative L2 2.3 % (SNR 32.8 dB), log-mel L1 0.020; on 12 test
+phrases relative L2 2.8–3.4 %, log-mel L1 0.023–0.024. Speed for the same 27 min of speech, whole process with model
+load, on a Xeon Gold 5412U measured on two days: 1 thread 108.0 → 71.4 s (×1.51) and 114.1 → 80.6 s (×1.42, 3 runs each),
+8 threads 30.7 → 26.5 s (×1.16) and 33.7 → 28.1 s (×1.20). On one vCPU of a cloud VM (Xeon, Emerald Rapids, 5 GB RAM),
+68 min of speech in four processes: 464 → 299 s (×1.55), that is 6.8 → 4.4 min per hour of speech, peak RSS 0.72 GB. On 8
+threads the stages it does not touch (prior, BERT, text encoder) take most of the remaining time.
 
 ### Why narrow 1-D convolutions were slow: the im2col trap
 
