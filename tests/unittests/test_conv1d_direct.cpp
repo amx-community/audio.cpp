@@ -45,7 +45,7 @@ ggml_tensor * tensor_with(ggml_context * ctx, const std::vector<float> & v, int6
     return t;
 }
 
-bool run(const Case & c, cd::Isa isa, int threads, std::mt19937 & rng) {
+bool run(const Case & c, cd::Isa isa, int threads, std::mt19937 & rng, bool amx = false) {
     const bool transposed = c.stride > 0;
     std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(ggml_init({512ULL * 1024 * 1024, nullptr, false}), ggml_free);
     auto * g = ctx.get();
@@ -103,8 +103,14 @@ bool run(const Case & c, cd::Isa isa, int threads, std::mt19937 & rng) {
     p.pre_slope = c.pre;
     p.post_slope = c.post;
     p.isa = isa;
+    p.amx = amx;
     std::vector<float> packed;
-    if (transposed) {
+    ggml_tensor * pw = nullptr;
+    if (amx) {
+        const auto bf = cd::pack_weight_amx(wv.data(), c.oc, c.ic, c.k);
+        pw = ggml_new_tensor_1d(g, GGML_TYPE_BF16, static_cast<int64_t>(bf.size()));
+        std::memcpy(pw->data, bf.data(), bf.size() * sizeof(uint16_t));
+    } else if (transposed) {
         p.transposed = true;
         p.stride = c.stride;
         p.out_begin = c.out_begin;
@@ -113,7 +119,9 @@ bool run(const Case & c, cd::Isa isa, int threads, std::mt19937 & rng) {
     } else {
         packed = cd::pack_weight(wv.data(), c.oc, c.ic, c.k);
     }
-    auto * pw = tensor_with(g, packed, static_cast<int64_t>(packed.size()));
+    if (pw == nullptr) {
+        pw = tensor_with(g, packed, static_cast<int64_t>(packed.size()));
+    }
     auto * out = cd::conv(g, x, state, pw, bias, residual, &p);
 
     auto * graph = ggml_new_graph_custom(g, 4096, false);
@@ -133,9 +141,11 @@ bool run(const Case & c, cd::Isa isa, int threads, std::mt19937 & rng) {
         max_r = std::max(max_r, static_cast<double>(std::fabs(a[i])));
     }
     const double rel = std::sqrt(num / std::max(den, 1e-30));
-    const bool ok = rel < 1e-5 && max_d < 1e-4 * std::max(1.0, max_r);
+    // AMX: input and weights rounded to BF16 (8 bits of mantissa), F32 accumulation
+    const bool ok = amx ? rel < 1e-2 : rel < 1e-5 && max_d < 1e-4 * std::max(1.0, max_r);
     std::printf("%s %-6s %s ic=%lld oc=%lld k=%lld d/s=%lld t=%lld s=%lld T_out=%lld threads=%d: max|d| %.2e rel L2 %.2e\n",
-                ok ? "ok  " : "FAIL", cd::isa_name(isa), transposed ? "convT" : "conv ", static_cast<long long>(c.ic),
+                ok ? "ok  " : "FAIL", amx ? "amx" : cd::isa_name(isa), transposed ? "convT" : "conv ",
+                static_cast<long long>(c.ic),
                 static_cast<long long>(c.oc), static_cast<long long>(c.k),
                 static_cast<long long>(transposed ? c.stride : c.d), static_cast<long long>(c.t),
                 static_cast<long long>(c.s), static_cast<long long>(T_out), threads, max_d, rel);
@@ -264,6 +274,26 @@ int main() {
             ok = run_gate(isa, 44, 192, true, threads, rng) && ok;
             ok = run_gate(isa, 37, 5, false, threads, rng) && ok;
         }
+    }
+    if (cd::amx_available()) {
+        for (const auto & c : cases) {
+            if (c.stride == 0 && cd::amx_supported(c.ic, c.oc)) {
+                for (const int threads : {1, 4, 8}) {
+                    ok = run(c, cd::Isa::Avx512, threads, rng, true) && ok;
+                }
+            }
+        }
+        // AMX block layouts: short windows (32 x 16 blocks), OC % 32 != 0 (16 x 32), partial blocks and chunks
+        for (const Case & c : std::vector<Case>{{192, 16, 5, 1, 44, 2, 0, 2, 1.0F, 1.0F, true, true},
+                                                {40, 48, 3, 2, 300, 4, 1, 4, 0.1F, 0.2F, true, true},
+                                                {33, 32, 7, 3, 1000, 18, 0, 18, 0.1F, 1.0F, false, false},
+                                                {64, 64, 1, 1, 17, 0, 0, 0, 1.0F, 1.0F, true, false}}) {
+            for (const int threads : {1, 3, 8}) {
+                ok = run(c, cd::Isa::Avx512, threads, rng, true) && ok;
+            }
+        }
+    } else {
+        std::printf("amx: not available, skipped\n");
     }
     engine::test::require(ok, "conv1d_direct differs from the ggml path");
     std::printf("all ok\n");
