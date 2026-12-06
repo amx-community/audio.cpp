@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace engine::models::gigaedge_tts {
@@ -16,9 +17,11 @@ namespace engine::models::gigaedge_tts {
 class GigaEdgeAcoustic {
 public:
     // conv1d_direct: the policy of the direct convolutions (the session option gigaedge_tts.conv1d_direct); a forced
-    // kernel on a non-CPU backend, or one the CPU lacks, throws std::runtime_error.
+    // kernel on a non-CPU backend, or one the CPU lacks, throws std::runtime_error. conv1d_amx: the session option
+    // gigaedge_tts.conv1d_amx (fork, opt-in AMX-BF16 flow and decoder convolutions); unset defers to AUDIOCPP_GIGAEDGE_AMX.
     GigaEdgeAcoustic(std::shared_ptr<const GigaEdgeTtsAssets> assets, core::BackendConfig backend,
-                     modules::conv1d_direct::Policy conv1d_direct = modules::conv1d_direct::Policy::Auto);
+                     modules::conv1d_direct::Policy conv1d_direct = modules::conv1d_direct::Policy::Auto,
+                     std::optional<bool> conv1d_amx = std::nullopt);
     ~GigaEdgeAcoustic();
 
     // BERT encodings [tokens, 768] of WordPiece ids (no [CLS]/[SEP]); longer inputs go window by window (511).

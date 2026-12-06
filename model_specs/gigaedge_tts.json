@@ -124,6 +124,13 @@
         "required": false,
         "default": "auto",
         "description": "Flow, decoder and text-side convolutions through the direct CPU kernels (conv1d_direct) instead of the ggml im2col graphs. auto uses them on a CPU session when the CPU has AVX-512F or AVX2+FMA and keeps the ggml graphs otherwise (other backends, other CPUs); off always keeps the ggml graphs; scalar, avx2 and avx512 force one kernel and are rejected on a non-CPU session or a CPU without it."
+      },
+      {
+        "name": "conv1d_amx",
+        "type": "bool",
+        "required": false,
+        "default": false,
+        "description": "Fork option: the wide flow and decoder convolutions (flow WaveNet kernel-5 layers, decoder convolutions with at least 32 input channels) on Intel AMX-BF16 tiles with F32 accumulation. About 1.5x faster on one thread and 1.16x on eight on a Xeon with AMX; the audio is no longer bit-exact with the F32 path (relative L2 of the waveform about 2-3 %, the same durations). Needs a CPU session, the avx512 conv1d_direct kernel and a CPU with AMX-BF16; elsewhere the F32 path runs. AUDIOCPP_GIGAEDGE_AMX=1 turns it on when the option is not given; AUDIOCPP_GIGAEDGE_AMX=0 or AUDIOCPP_AMX=0 keeps it off."
       }
     ],
     "load": []
