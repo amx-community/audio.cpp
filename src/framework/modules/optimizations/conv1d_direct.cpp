@@ -1,5 +1,6 @@
 #include "engine/framework/modules/optimizations/conv1d_direct.h"
 
+#include "engine/framework/core/amx.h"
 #include "engine/framework/core/module.h"
 
 #include <algorithm>
@@ -13,6 +14,9 @@
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
 #define ENGINE_CONV1D_DIRECT_X86 1
+#if defined(__linux__)
+#define ENGINE_CONV1D_DIRECT_AMX 1
+#endif
 #endif
 
 namespace engine::modules::conv1d_direct {
@@ -422,6 +426,195 @@ __attribute__((target("avx2,fma"))) void tile_avx2(const float * buf, int64_t ld
 
 #endif
 
+// ---- fork patch: AMX-BF16 tiles ----
+//
+// The same op with the multiply-adds on AMX: a thread gathers a time chunk of the virtual input as conv1d_direct does
+// (state, zero padding, pre-activation), rounds it to BF16 with neighbouring channels interleaved, xp[ICp/2][ld][2] --
+// the VNNI layout of a B tile: for tap j and input channels 32c..32c+31, rows are channel pairs and columns are 16
+// time steps, read straight from xp with a row stride of ld pairs. A tiles are the weights packed at load time as
+// [OC][K][ICp] BF16. C tiles (F32) are stored to a scratch block and written with bias, post-activation and residual
+// by the AVX-512 store of the F32 path. Two C tiles per block: 16 output channels x 32 steps, or 32 x 16 for short
+// windows (the flow: 44 steps). Tile registers tmm4..tmm7, configured as ggml's AMX code configures them (16 x 64 bytes;
+// tmm0..3 as ggml sets them), so configurations never conflict; the config is loaded at every op.
+
+#ifdef ENGINE_CONV1D_DIRECT_AMX
+
+struct alignas(64) TileConfig {
+    uint8_t palette_id;
+    uint8_t start_row;
+    uint8_t reserved[14];
+    uint16_t colsb[16];
+    uint8_t rows[16];
+};
+
+// row[2t] = bf16(a[t]), row[2t + 1] = bf16(b[t]) for t < n (n % 16 == 0); b may be null (zeros)
+__attribute__((target("avx512f,avx512bw,avx512bf16"))) void interleave_bf16(const float * a, const float * b,
+                                                                          uint16_t * row, int64_t n) {
+    const __m512i idx = _mm512_set_epi16(31, 15, 30, 14, 29, 13, 28, 12, 27, 11, 26, 10, 25, 9, 24, 8, 23, 7, 22, 6, 21, 5,
+                                         20, 4, 19, 3, 18, 2, 17, 1, 16, 0);
+    for (int64_t t = 0; t < n; t += 16) {
+        const __m256i va = (__m256i) _mm512_cvtneps_pbh(_mm512_loadu_ps(a + t));
+        const __m256i vb = b != nullptr ? (__m256i) _mm512_cvtneps_pbh(_mm512_loadu_ps(b + t)) : _mm256_setzero_si256();
+        const __m512i ab = _mm512_inserti64x4(_mm512_castsi256_si512(va), vb, 1);
+        _mm512_storeu_si512(row + 2 * t, _mm512_permutexvar_epi16(idx, ab));
+    }
+}
+
+// The tile loop of one block: C4, C5 += sum over taps j and 32-channel blocks c. wide_time: C4 = [o0, t0], C5 = [o0, t0+16];
+// otherwise C4 = [o0, t0], C5 = [o0+16, t0].
+__attribute__((target("amx-tile,amx-bf16"))) void amx_block(const uint16_t * wo, int64_t Kw, int64_t ICp, int64_t K,
+                                                           const uint16_t * xb, int64_t D, int64_t ld, int64_t IB,
+                                                           bool wide_time) {
+    _tile_zero(4);
+    _tile_zero(5);
+    const int64_t wstride = Kw * 2;
+    const int64_t xstride = ld * 4;
+    for (int64_t j = 0; j < K; ++j) {
+        const uint16_t * xj = xb + j * D * 2;
+        const uint16_t * wj = wo + j * ICp;
+        for (int64_t c = 0; c < IB; ++c) {
+            const uint16_t * xc = xj + c * 16 * ld * 2;
+            _tile_loadd(7, xc, xstride);
+            _tile_loadd(6, wj + c * 32, wstride);
+            _tile_dpbf16ps(4, 6, 7);
+            if (wide_time) {
+                _tile_loadd(7, xc + 32, xstride);
+            } else {
+                _tile_loadd(6, wj + 16 * Kw + c * 32, wstride);
+            }
+            _tile_dpbf16ps(5, 6, 7);
+        }
+    }
+}
+
+__attribute__((target("amx-tile"))) void amx_load_config() {
+    TileConfig tc = {};
+    tc.palette_id = 1;
+    tc.rows[0] = 8;
+    tc.colsb[0] = 64;
+    tc.rows[1] = 8;
+    tc.colsb[1] = 64;
+    tc.rows[2] = 16;
+    tc.colsb[2] = 32;
+    tc.rows[3] = 16;
+    tc.colsb[3] = 32;
+    for (int i = 4; i < 8; ++i) {
+        tc.rows[i] = 16;
+        tc.colsb[i] = 64;
+    }
+    _tile_loadconfig(&tc);
+}
+
+__attribute__((target("amx-tile"))) void amx_store(float * scratch, bool wide_time) {
+    // scratch: 32 rows x 16 or 16 rows x 32 floats
+    if (wide_time) {
+        _tile_stored(4, scratch, 32 * 4);
+        _tile_stored(5, scratch + 16, 32 * 4);
+    } else {
+        _tile_stored(4, scratch, 16 * 4);
+        _tile_stored(5, scratch + 16 * 16, 16 * 4);
+    }
+}
+
+void compute_amx(const Operands & o, ggml_tensor * dst, int ith, int nth) {
+    const Params & p = *o.p;
+    const int64_t IC = p.in_channels, OC = p.out_channels, K = o.taps, D = o.step, span = o.span;
+    const int64_t ICp = (IC + 31) / 32 * 32, IB = ICp / 32, NP = ICp / 2, Kw = K * ICp;
+    const int64_t T_out = dst->ne[0];
+    const bool wide_time = T_out > 48 || OC % 32 != 0;
+    const int64_t bo = wide_time ? 16 : 32, bt = wide_time ? 32 : 16;
+    const int64_t n_ob = OC / bo, n_tb = (T_out + bt - 1) / bt;
+    // Short windows (the flow, conv_pre): every thread gathers the whole input once and takes units of one block,
+    // output-channel-major, so consecutive blocks of a thread share their weights. Long inputs: time chunks of `chunk`
+    // blocks (the BF16 input of a chunk within ~48 KB), a unit = one chunk x one channel block, chunk-major; at least
+    // ~4 units per thread where the shape allows.
+    const bool short_window = n_tb * bt <= 64;
+    int64_t chunk = n_tb;
+    if (!short_window) {
+        const int64_t fit = std::max<int64_t>(1, (24576 / NP - span - 16) / bt);
+        chunk = std::max<int64_t>(1, std::min<int64_t>({fit, n_tb, n_tb * n_ob / (4 * static_cast<int64_t>(nth))}));
+    }
+    const int64_t n_chunks = (n_tb + chunk - 1) / chunk;
+    const int64_t n_units = short_window ? n_ob * n_tb : n_chunks * n_ob;
+    const int64_t per = (n_units + nth - 1) / nth;
+    const int64_t first = std::min<int64_t>(n_units, static_cast<int64_t>(ith) * per);
+    const int64_t last = std::min<int64_t>(n_units, first + per);
+    if (first >= last) {
+        return;
+    }
+    const int64_t width = chunk * bt + span;      // gathered columns of a chunk
+    const int64_t ld = (width + 16 + 15) / 16 * 16; // + 16: the second time tile of a partial block reads past `width`
+    // scratch: 2 F32 rows of the gather, xp (NP * ld pairs), the C block
+    const int64_t xp_floats = NP * ld;
+    float * frow = tl_scratch.get(static_cast<size_t>(2 * ld + xp_floats + 512 + 64));
+    float * grow = frow + ld;
+    uint16_t * xp = reinterpret_cast<uint16_t *>(grow + ld);
+    float * cblk = grow + ld + xp_floats;
+    cblk = reinterpret_cast<float *>((reinterpret_cast<std::uintptr_t>(cblk) + 63) & ~static_cast<std::uintptr_t>(63));
+    const auto * wp = reinterpret_cast<const uint16_t *>(o.weight);
+    float * out = static_cast<float *>(dst->data);
+    const int64_t ld_out = dst->nb[1] / static_cast<int64_t>(sizeof(float));
+    amx_load_config();
+    int64_t gathered = -1;
+    for (int64_t unit = first; unit < last; ++unit) {
+        const int64_t ch = short_window ? 0 : unit / n_ob;
+        const int64_t ob = short_window ? unit / n_tb : unit % n_ob;
+        const int64_t c0 = ch * chunk * bt;
+        if (ch != gathered) {
+            for (int64_t pr = 0; pr < NP; ++pr) {
+                const int64_t ca = 2 * pr, cb = 2 * pr + 1;
+                if (ca < IC) {
+                    gather_row(Isa::Avx512, o, ca, c0, width, frow);
+                    std::memset(frow + width, 0, static_cast<size_t>(ld - width) * sizeof(float));
+                } else {
+                    std::memset(frow, 0, static_cast<size_t>(ld) * sizeof(float));
+                }
+                const bool has_b = cb < IC;
+                if (has_b) {
+                    gather_row(Isa::Avx512, o, cb, c0, width, grow);
+                    std::memset(grow + width, 0, static_cast<size_t>(ld - width) * sizeof(float));
+                }
+                interleave_bf16(frow, has_b ? grow : nullptr, xp + pr * ld * 2, ld);
+            }
+            gathered = ch;
+        }
+        const int64_t o0 = ob * bo;
+        const uint16_t * wo = wp + o0 * Kw;
+        const int64_t sub0 = short_window ? unit % n_tb : 0;
+        const int64_t sub1 = short_window ? sub0 + 1 : chunk;
+        for (int64_t sub = sub0; sub < sub1; ++sub) {
+            const int64_t t0 = c0 + sub * bt;
+            if (t0 >= T_out) {
+                break;
+            }
+            amx_block(wo, Kw, ICp, K, xp + (t0 - c0) * 2, D, ld, IB, wide_time);
+            amx_store(cblk, wide_time);
+            const int64_t n = std::min(bt, T_out - t0);
+            for (int64_t r = 0; r < bo; ++r) {
+                const int64_t co = o0 + r;
+                const float * r_in = o.residual == nullptr
+                                         ? nullptr
+                                         : reinterpret_cast<const float *>(static_cast<const char *>(o.residual->data) +
+                                                                           co * o.residual->nb[1]) +
+                                               t0;
+                store_row(Isa::Avx512, cblk + r * bt, out + co * ld_out + t0, r_in, n,
+                          o.bias == nullptr ? 0.0F : o.bias[co], p.post_slope);
+            }
+        }
+    }
+}
+
+#endif
+
+bool amx_runtime() {
+#ifdef ENGINE_CONV1D_DIRECT_AMX
+    static const bool on = has_avx512() && core::amx::bf16_available();
+    return on;
+#else
+    return false;
+#endif
+}
+
 void run_tile(Isa isa, const float * buf, int64_t ld, const float * wg, int64_t IC, int64_t K, int64_t D, bool lanes,
               float * acc) {
 #ifdef ENGINE_CONV1D_DIRECT_X86
@@ -460,6 +653,12 @@ void compute(ggml_tensor * dst, int ith, int nth, void * userdata) {
         o.step = p.dilation;
     }
     o.span = (o.taps - 1) * o.step;
+#ifdef ENGINE_CONV1D_DIRECT_AMX
+    if (p.amx) {
+        compute_amx(o, dst, ith, nth);
+        return;
+    }
+#endif
     const int64_t T_out = dst->ne[0];
     const int64_t OC = dst->ne[1];
     const int64_t IC = p.in_channels;
@@ -696,6 +895,30 @@ ggml_tensor * gate_tanh_sigmoid(ggml_context * ctx, ggml_tensor * x, ggml_tensor
                           const_cast<Isa *>(&kIsas[static_cast<int>(isa)]));
 }
 
+bool amx_available() {
+    return amx_runtime();
+}
+
+bool amx_supported(int64_t in_channels, int64_t out_channels) {
+    return in_channels > 0 && out_channels > 0 && out_channels % 16 == 0;
+}
+
+std::vector<uint16_t> pack_weight_amx(const float * weight, int64_t out_channels, int64_t in_channels, int64_t kernel) {
+    const int64_t icp = (in_channels + 31) / 32 * 32;
+    std::vector<uint16_t> out(static_cast<size_t>(out_channels * kernel * icp), 0);
+    for (int64_t o = 0; o < out_channels; ++o) {
+        for (int64_t i = 0; i < in_channels; ++i) {
+            for (int64_t k = 0; k < kernel; ++k) {
+                uint32_t u;
+                std::memcpy(&u, &weight[(o * in_channels + i) * kernel + k], 4);
+                out[static_cast<size_t>((o * kernel + k) * icp + i)] =
+                    static_cast<uint16_t>((u + 0x7fffU + ((u >> 16) & 1U)) >> 16);  // round to nearest even
+            }
+        }
+    }
+    return out;
+}
+
 Policy parse_policy(std::string_view value) {
     if (value == "auto") {
         return Policy::Auto;
@@ -813,7 +1036,12 @@ ggml_tensor * conv(ggml_context * ctx, ggml_tensor * x, ggml_tensor * state, ggm
     if (p.isa == Isa::Off) {
         throw std::runtime_error("conv1d_direct: called with the direct path off (Params::isa)");
     }
-    if (x->type != GGML_TYPE_F32 || packed_weight->type != GGML_TYPE_F32 || x->ne[1] != p.in_channels ||
+    if (p.amx && (!amx_runtime() || p.transposed || !amx_supported(p.in_channels, p.out_channels) ||
+                  packed_weight->type != GGML_TYPE_BF16 ||
+                  ggml_nelements(packed_weight) != p.out_channels * p.kernel * ((p.in_channels + 31) / 32 * 32))) {
+        throw std::runtime_error("conv1d_direct: AMX path unavailable or wrong packed weight");
+    }
+    if (x->type != GGML_TYPE_F32 || (!p.amx && packed_weight->type != GGML_TYPE_F32) || x->ne[1] != p.in_channels ||
         x->nb[0] != sizeof(float) || (x->ne[2] * x->ne[3]) != 1) {
         throw std::runtime_error("conv1d_direct: x must be F32 [T, IC] with contiguous rows");
     }
@@ -841,7 +1069,7 @@ ggml_tensor * conv(ggml_context * ctx, ggml_tensor * x, ggml_tensor * state, ggm
     if (T_out <= 0) {
         throw std::runtime_error("conv1d_direct: empty output");
     }
-    if (ggml_nelements(packed_weight) != weights || !ggml_is_contiguous(packed_weight)) {
+    if ((!p.amx && ggml_nelements(packed_weight) != weights) || !ggml_is_contiguous(packed_weight)) {
         throw std::runtime_error("conv1d_direct: packed weight size mismatch");
     }
     if (bias != nullptr && (bias->type != GGML_TYPE_F32 || ggml_nelements(bias) != p.out_channels ||

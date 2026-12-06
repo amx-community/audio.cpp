@@ -77,7 +77,22 @@ struct Params {
     int64_t out_length = 0;
     // The kernel from select(); Isa::Off is rejected by conv().
     Isa isa = Isa::Off;
+    // Fork patch: AMX-BF16 tiles (Conv1d only, amx_supported()): packed_weight from pack_weight_amx (BF16), the input
+    // rounded to BF16 as it is gathered, F32 accumulation; gather, bias, activations and residual as above. Not
+    // bit-exact with the F32 kernels, so a model turns it on per convolution.
+    bool amx = false;
 };
+
+// Fork patch: AMX-BF16 for conv1d_direct. True when this build and CPU can run it (core::amx::bf16_available(), so
+// AUDIOCPP_AMX=0 turns it off); the model decides per convolution and session.
+bool amx_available();
+
+// Shapes the AMX kernel takes: Conv1d with out_channels % 16 == 0 (input channels are zero-padded to a multiple of 32).
+bool amx_supported(int64_t in_channels, int64_t out_channels);
+
+// Conv1d weight [OC][IC][K] (PyTorch order) -> [OC][K][ICp] BF16 bits (round to nearest even), ICp = IC rounded up to 32,
+// zero-padded: rows of the AMX A tiles.
+std::vector<uint16_t> pack_weight_amx(const float * weight, int64_t out_channels, int64_t in_channels, int64_t kernel);
 
 // Conv1d (stride 1): y [T_out, OC] = post(conv(pad(concat(state, pre(x)))) + bias) + residual,
 // T_out = pad_left + S + T + pad_right - (K - 1) * dilation.
