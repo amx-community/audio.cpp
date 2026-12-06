@@ -60,6 +60,7 @@ and TTS for a personal voice assistant.
 | AMX weight buffer | on by default with AMX-INT8; `AUDIOCPP_AMX_STORES=0` turns it off, `=<store>[,<store>…]` or `all` picks the stores | Q8_0 matrices of the weight stores go to ggml's AMX buffer type, so their MUL_MATs run on AMX-INT8 tiles |
 | AMX flash attention | on by default with AMX-BF16; `GGML_FA_AMX=0` turns it off | Q·Kᵀ and softmax·V of the tiled CPU flash attention on AMX-BF16 tiles |
 | AMX Conv1d for HiFT | on by default with AMX-BF16; `AUDIOCPP_HIFT_AMX=0` turns it off | stride-1 Conv1d of the HiFT vocoder on AMX-BF16 tiles, no im2col |
+| AMX for GigaEdge TTS | opt-in: `--session-option gigaedge_tts.conv1d_amx=true` (CLI and server) or `AUDIOCPP_GIGAEDGE_AMX=1` | the wide flow and decoder convolutions on AMX-BF16 tiles: ×1.4–1.55 on 1 thread, ×1.16–1.20 on 8; not bit-exact, so off by default; see [below](#gigaedge-tts) |
 | RoPE memo | `GGML_ROPE_MEMO=1` (opt-in, not AMX) | caches RoPE sin/cos rows that DiT models recompute in every layer and step |
 | GigaAM-v4 beyond upstream | `head=both`, `hotwords`, `gigaam_asr.vad_model_path=gigaam-v4-vad.gguf`, `beam_size`, … | word confidence, the `ctc` revision, both heads, hotwords, `transcribe_longform` segmentation, beam search, the checkpoint's F16 RoPE tables; see [below](#gigaam-v4) |
 | Plain Whisper | upstream since [#1553](https://github.com/0xShug0/audio.cpp/pull/1553): packages `whisper_large_v3_turbo_q8_0` and `thewhisper_large_v3_turbo_q8_0` of the `crisperwhisper` family | the fork adds the FLEURS WER of both on the model page, ru / en: turbo 4.42 / 4.34 %, TheWhisper 3.93 / 4.10 % (CUDA; Russian with ё folded into е); see [the model page](docs/models/crisperwhisper.md#plain-whisper-checkpoints). On long recordings on the CPU we recommend TheWhisper, see [below](#whisper-on-long-recordings) |
@@ -118,8 +119,9 @@ with upload), the machine quiet but not idle; median of 3 (2 for the switched-of
 another rendering of the same phrase (same length; the flow runs on Q8_0 AMX tiles and BF16 attention and the vocoder on
 BF16, so the waveforms do not line up sample by sample). The HiFT path alone changes the phase of the vocoder's sine source
 (correlation 0.5–0.7 against the F32 path, log-mel L1 0.14–0.19) for a small gain over the direct F32 kernel (the time outside
-the flow and the language model, vocoder included, 0.64 → 0.56 s per request on 4 threads); `AUDIOCPP_HIFT_AMX=0` keeps the F32 vocoder with the rest of AMX on. GigaEdge TTS is F32 and
-takes no AMX path: its output is byte-identical with AMX on and off.
+the flow and the language model, vocoder included, 0.64 → 0.56 s per request on 4 threads); `AUDIOCPP_HIFT_AMX=0` keeps the F32 vocoder with the rest of AMX on. GigaEdge TTS is F32 by
+default and takes no AMX path unless asked (`gigaedge_tts.conv1d_amx`, below): its default output is byte-identical with AMX on
+and off.
 
 On a CPU without AMX (Ryzen 9 5950X, AVX2, 14 threads) nothing switches on, and the texts and times are those of the previous
 build: GigaAM-v4 offline (10 min, Q8_0 and F16) and streaming (5 min, 320 ms), Whisper large-v3-turbo (5 min) and GigaEdge
@@ -164,6 +166,19 @@ length, lower is better. Xeon Gold 5412U (AVX-512; AMX unused: everything is F32
 
 Peak RSS 0.50 GB (SDK 0.48–0.54 GB). The sound is the SDK's: 2228 of 2228 durations equal per voice, end to end
 correlation ≥ 0.999998 on 24 phrases.
+
+**AMX option (opt-in).** `--session-option gigaedge_tts.conv1d_amx=true` (CLI or server; `session_options` in a server
+config) or `AUDIOCPP_GIGAEDGE_AMX=1` runs the widest convolutions on AMX-BF16 tiles inside the same direct op: the 16 flow
+WaveNet layers (192 → 384 channels, kernel 5) and the decoder convolutions with at least 32 input channels; inputs and weights
+rounded to BF16, F32 accumulation. Xeon Gold 5412U, 27 min of speech (a short story, 63 paragraphs), whole process with model
+load, two days: **1 thread 108.0 → 71.4 s and 114.1 → 80.6 s (×1.42–1.51), 8 threads 30.7 → 26.5 s and 33.7 → 28.1 s
+(×1.16–1.20)**; on 8 threads the stages it does not touch (prior, BERT, text encoder) take most of what is left. **One vCPU of
+a cloud VM** (Xeon, Emerald Rapids, 5 GB RAM), 68 min of speech (three short stories) in four processes: 464 → 299 s (×1.55),
+**6.8 → 4.4 min per hour of speech**, peak RSS 0.72 GB, the same audio byte for byte as on the 5412U. It is off by default, unlike the fork's other AMX paths, because the audio is not
+bit-exact: against F32 every duration is the same, the waveform differs by relative L2 2.3 % (SNR 32.8 dB, log-mel L1 0.020)
+on the story and 2.8–3.4 % on 12 test phrases (for scale: the HiFT AMX path above, log-mel 0.14–0.19). Without the option the
+audio is byte for byte the previous build's. It needs AMX-BF16 and the `avx512` direct kernel; elsewhere the F32 path runs and
+one `[amx]` line says so. `AUDIOCPP_GIGAEDGE_AMX=0` or `AUDIOCPP_AMX=0` keep it off.
 
 **The trap that made it slow.** Before, 97 % of the time was the flow and the HiFi-GAN decoder: narrow (8–64 channel)
 dilated 1-D convolutions over thousands of samples. `ggml_conv_1d` is im2col + matrix multiply, and here the cost was not
