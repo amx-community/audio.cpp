@@ -42,15 +42,17 @@
 #include <omp.h>
 #endif
 
-#if defined(GGML_USE_LLAMAFILE) && defined(__ARM_FEATURE_SVE) && defined(__ARM_NEON) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) && !defined(_MSC_VER)
-#define GGML_USE_LLAMAFILE_SVE_F16_F32
+// F16 x F32 products on Arm with FP16 vector arithmetic go to tinyBLAS with F32 accumulation, also on
+// SVE and I8MM builds, where GGML_USE_LLAMAFILE is undefined below.
+#if defined(GGML_USE_LLAMAFILE) && defined(__ARM_NEON) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) && !defined(_MSC_VER)
+#define GGML_USE_LLAMAFILE_ARM_F16_F32
 #endif
 
 #if defined(__ARM_FEATURE_SVE) || defined(__ARM_FEATURE_MATMUL_INT8)
 #undef GGML_USE_LLAMAFILE
 #endif
 
-#if defined(GGML_USE_LLAMAFILE) || defined(GGML_USE_LLAMAFILE_SVE_F16_F32)
+#if defined(GGML_USE_LLAMAFILE) || defined(GGML_USE_LLAMAFILE_ARM_F16_F32)
 #include "llamafile/sgemm.h"
 #endif
 
@@ -1312,7 +1314,7 @@ void ggml_compute_forward_mul_mat(
     // nb01 >= nb00 - src0 is not transposed
     //   compute by src0 rows
 
-#ifdef GGML_USE_LLAMAFILE_SVE_F16_F32
+#ifdef GGML_USE_LLAMAFILE_ARM_F16_F32
     // Small jobs can spend more time at barriers than in the matrix multiply.
     if (!params->use_ref && dst->op == GGML_OP_MUL_MAT && src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 &&
             ne11 >= 8 && ne01 >= 4 && ne00 >= 4 && ggml_is_matrix(src0) && ggml_is_matrix(src1) &&

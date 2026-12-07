@@ -3875,7 +3875,7 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
 #elif defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) && !defined(_MSC_VER)
         if (n < 8)
             return false;
-#if defined(__ARM_FEATURE_SVE) && defined(__ARM_NEON)
+#if defined(__ARM_NEON)
         if (Btype == GGML_TYPE_F32) {
             tinyBLAS<4, float32x4_t, float32x4_t, ggml_fp16_t, float, float> tb{ params,
                 k, (const ggml_fp16_t *)A, lda,
