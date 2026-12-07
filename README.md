@@ -48,6 +48,9 @@ and TTS for a personal voice assistant.
 - **GigaAM-v4 beyond upstream**: word confidence, the `ctc` revision, both heads at once, hotwords, GigaAM's own VAD for
   long audio, token timestamps, chunked offline mode, the checkpoint's F16 RoPE tables and (fork-only) beam search. See
   [below](#gigaam-v4).
+- **Fish Audio Drama 3 faster than real time on the CPU**: the codec on AMX, the repeated history of long texts prefilled
+  once (on by default) and a package with Q4_K dense matrices and a Q8_0 audio tower that you convert yourself from the
+  original weights. A 10 min four-voice dialogue: real-time factor 2.00 → 1.10. See [below](#fish-audio-drama-3).
 - **GigaEdge TTS** (Russian, on-device class; upstream since #1488): matches the vendor SDK and is faster than it on
   1–16 threads. See
   [below](#gigaedge-tts).
@@ -62,6 +65,8 @@ and TTS for a personal voice assistant.
 | AMX Conv1d for HiFT | on by default with AMX-BF16; `AUDIOCPP_HIFT_AMX=0` turns it off | stride-1 Conv1d of the HiFT vocoder on AMX-BF16 tiles, no im2col |
 | AMX for GigaEdge TTS | opt-in: `--session-option gigaedge_tts.conv1d_amx=true` (CLI and server) or `AUDIOCPP_GIGAEDGE_AMX=1` | the wide flow and decoder convolutions on AMX-BF16 tiles: ×1.4–1.55 on 1 thread, ×1.16–1.20 on 8; not bit-exact, so off by default; see [below](#gigaedge-tts) |
 | AMX for the Fish DAC codec | on by default with AMX-BF16; `AUDIOCPP_FISH_CODEC_AMX=0` turns it off, `AUDIOCPP_FISH_CODEC_FP16=1` takes the AVX512-FP16 tiles instead | the waveform decoder of the Fish DAC codec (Fish Audio Drama 3, `fish_drama3`) on `conv1d_direct`: Conv1d on AMX-BF16 tiles, ConvTranspose1d in polyphase form, the Snakes in the input gather; the codec 21 → 2 ms per audio frame, see [below](#fish-dac-codec) |
+| Drama 3 history prefill reuse | on by default; `--session-option fish_drama3.reuse_history_prefill=false` turns it off | a long text is generated in chunks whose prompts repeat the voice references and the first generated take; the session keeps the prefill state at the end of both and resumes from it, so only the latest take and the new text are prefilled. Prefill of a 12-line dialogue 88.7 → 47.6 s. Changes the sampled takes (like upstream's `reuse_reference_prefill`), not their quality; see [below](#fish-audio-drama-3) |
+| Drama 3 package for the CPU | convert the original weights: `tools/gguf/fish_drama3_convert.py --dense-type q4_k --tower-type q8_0` (`--low-disk`: a 25 GiB intermediate instead of 68 GiB) | Q4_K dense backbone matrices (backbone step −4.7 ms per audio frame) and a Q8_0 codebook tower (−4.1 ms); the weights are not distributed here, see [below](#converting-the-package) |
 | Convolution bias by broadcast | always (CPU) | Conv1d / ConvTranspose1d add an F32 bias by broadcasting instead of `ggml_repeat` + add; the output is bit-identical. The repeats were 26 % of the Fish DAC decoder |
 | RoPE memo | `GGML_ROPE_MEMO=1` (opt-in, not AMX) | caches RoPE sin/cos rows that DiT models recompute in every layer and step |
 | GigaAM-v4 beyond upstream | `head=both`, `hotwords`, `gigaam_asr.vad_model_path=gigaam-v4-vad.gguf`, `beam_size`, … | word confidence, the `ctc` revision, both heads, hotwords, `transcribe_longform` segmentation, beam search, the checkpoint's F16 RoPE tables; see [below](#gigaam-v4) |
@@ -152,8 +157,8 @@ one cloned; 866 frames), real-time factor without the warm-up requests:
 | real-time factor, short set | 1.47–1.50 | 1.33–1.37 | 1.07–1.15 | 1.09–1.11 |
 | real-time factor, 444-character text in 4 chunks, plain and cloned | 1.64 | | 1.22 | |
 
-The rest of a frame is the A3B backbone step (24 ms) and the codebook tower (13.5 ms), so Drama 3 is still slower than
-real time on this CPU.
+The rest of a frame is the A3B backbone step (24 ms) and the codebook tower (13.5 ms); the next section takes Drama 3
+below real time.
 
 **Sound.** The codes do not change (the codec runs after generation), so the audio can be compared sample by sample with
 the F16 graph: SNR 42–47 dB with AMX on the short set, 43.7–45.5 dB on the long text, 43.7–44.6 dB with two more cloned
@@ -163,6 +168,91 @@ same samples as the CLI, and its streaming route with AMX has an SNR of 46 dB ag
 own stream-vs-offline difference is 54–56 dB). With `AUDIOCPP_FISH_CODEC_AMX=0` or `AUDIOCPP_AMX=0` the WAVs are byte for
 byte those of the build before the change. Not run on a CPU without AMX: the model needs about 25 GB of RAM, more than our
 AVX2 machine has; there the codec takes the same stock path as with `AUDIOCPP_AMX=0`.
+
+## Fish Audio Drama 3
+
+**Faster than real time on a Xeon without a GPU.** After the codec, two stages kept Drama 3 above real time: the prefill
+of the prompt history in long texts and the per-frame weight reads of the backbone and the codebook tower. The fork
+prefills the repeated history once and offers a package with lighter dense matrices.
+
+**History prefill reuse** (`fish_drama3.reuse_history_prefill`, on by default). A long text is generated in chunks
+(`text_chunk_mode`, `text_chunk_size`). From the second chunk on, each chunk's prompt repeats the system turn with the
+voice references, explicit `previous_takes` and the first generated take; only the latest take and the new text change.
+Upstream prefills all of it again for every chunk (`reuse_reference_prefill` keeps only the references). The fork cuts the
+prefill at the end of the references and at the end of the repeated history, keeps up to three snapshots of the backbone
+and tower state there, and resumes each prompt from the longest snapshot that starts it; a new request with the same voice
+resumes after the references. A prompt with neither a reference nor history is prefilled in one piece, as before. The
+cuts change the arithmetic, so the sampled take differs from a monolithic prefill once a prompt has a reference, previous
+takes or an earlier chunk (as with `reuse_reference_prefill`); repeated runs with the same seed stay identical. Offline
+sessions with resident experts only; streaming and disk-backed experts keep the monolithic prefill. Each snapshot is about
+155 MiB at context 2048 (230 MiB at 4096); peak RSS +0.7 GB at context 4096. Off:
+`--session-option fish_drama3.reuse_history_prefill=false`.
+
+**A package with lighter dense matrices.** The dense backbone matrices in Q4_K instead of Q8_0 (full and linear attention,
+shared expert: 1.49 → 0.79 GB read per frame) and the audio tower in Q8_0 instead of F16 (2.06 → 1.09 GB); experts, routers,
+small gates, the output head, the text embedding and the codec stay as in the usual Q4_K_S package. The relative RMS error
+of the tower weights is 0.5–0.7 %. The loader takes these types as they are; only the conversion changes.
+
+Xeon Gold 5412U, 24 threads, offline, seed 123, Q4_K experts; real-time factor = time to synthesize / audio length, lower
+is better:
+
+| | codec on AMX (`amx` before this) | + history prefill | + Q8_0 tower | + Q4_K dense | all three: this branch and the package below |
+|---|---|---|---|---|---|
+| 10 min four-voice dialogue, 52 lines in one request¹ | 1.62 | | | | **1.10** |
+| its first 12 lines¹ | 1.51 | 1.24–1.29 | 1.17 | 1.18 | **1.11** |
+| short set: two phrases, one cloned voice² | 1.07 | 1.02 | 0.93 | 0.94 | **0.86** |
+| 444-character text in 4 chunks, plain and cloned² | 1.23 | 1.15 | 1.02 | 1.03 | **0.97** |
+| backbone step / tower, ms per audio frame (46.4 ms of audio) | 24.9 / 14.7 | 25.7 / 15.4 | 24.7 / 11.2 | 21.0 / 15.0 | 20.9 / 11.3 |
+
+¹ Russian, four synthetic voices, `multi_reference_cond` with four references, `text_chunk_mode=endline`,
+`text_chunk_size=320`, `max_tokens=1400`, context 4096, `reuse_reference_prefill=true`. The build before the codec work
+took 2.00 on the whole dialogue. The prefill was 33–41 % of the time; with the history prefill it is 47.6 instead of
+88.7 s on the 12 lines, 434 instead of 830 new prompt rows per line. ² Default session options (context 2048). The last
+column is this branch with the package converted below; the three middle columns isolate each change and were measured on
+an earlier build of these patches with the tower and dense tensors loaded from a separate file (dense Q4_K requantized from
+the Q8_0 package), which gave 1.07 / 1.13 / 0.86 / 0.96 with all three.
+
+**Sound.** Codes differ from the stock path from the first cut on, so the audio cannot be compared sample by sample. GigaAM-v4
+transcripts against those of the codec-only build: the whole dialogue 22 of 1046 words differ with this branch and the package (36 of 52
+lines word for word): spellings of Latin names, numbers and interjections; no dropped text. The short set gives the same words, the long text one inflection. Listen before you rely on it.
+
+### Converting the package
+
+The weights are **not** distributed here. They are [fishaudio/drama-3](https://huggingface.co/fishaudio/drama-3) under the
+[Fish Audio Community License](https://huggingface.co/fishaudio/drama-3/blob/main/LICENSE) (free for research and
+non-commercial use, commercial use limited; read it before you download). If you distribute a package or a product that
+uses it, the license asks for a copy of the license, its attribution notice in a NOTICE file and "Built with Fish Audio"
+displayed prominently. This fork is not affiliated with or endorsed by Fish Audio.
+
+Download revision `78e5ab79e49aa9a25abe8799eff2c4d73a1c3216` (41.5 GB) into `models/drama-3-78e5ab7`, build
+`audiocpp_gguf` (see [Prepare weights with uv](docs/models/fish_drama3.md#prepare-weights-with-uv)) and run from the
+repository root:
+
+```bash
+uv run --no-project --python 3.12 --with huggingface_hub hf download fishaudio/drama-3 \
+  --revision 78e5ab79e49aa9a25abe8799eff2c4d73a1c3216 --local-dir models/drama-3-78e5ab7
+uv run --python 3.12 tools/gguf/fish_drama3_convert.py --checkpoint models/drama-3-78e5ab7 --low-disk \
+  --output models/drama-3-78e5ab7-intermediate.gguf \
+  --quantized-output models/drama-3-experts-Q4_K-dense-Q4_K-tower-Q8_0.gguf --gguf-tool build/bin/audiocpp_gguf \
+  --expert-type q4_k --backbone-type q8_0 --dense-type q4_k --tower-type q8_0
+```
+
+`--low-disk` quantizes the expert banks four layers at a time before they enter the intermediate, so the intermediate
+takes about 25 GiB instead of 68 GiB and the package is the same byte for byte. Peak disk use is about 85 GiB with the
+39 GiB checkpoint kept (the FP16 path needs about 128 GiB). To save more, run the first step with `--output` only, delete
+the checkpoint's `*.safetensors` and `codec.pth`, and run the package step with `--input-gguf
+models/drama-3-78e5ab7-intermediate.gguf --quantized-output …` and the same type flags (peak about 65 GiB).
+
+The package is 21.4 GiB (22,935,505,504 bytes; the usual Q4_K_S package is 22.9 GiB). With these paths and this branch's
+model spec its sha256 is `eb322e1d182d980179d0a6dfcb0094de29af2bb7939941343ac8b2db8dbf5cd4`; other directory names change
+only the header (the package name and the source path). Every tensor whose type matches the usual third-party Q4_K_S
+package, which was converted independently from the same revision with upstream's script (experts, routers, gates,
+embeddings, output head, norms and codec: 1049 of 1386 tensors), is byte for byte the same, and the Q8_0 tower tensors
+equal a Q8_0 quantization of that package's F16 tower. With `--expert-type q4_k` alone the script reproduces all 1386
+tensors of that package. Two runs of the package step gave the same sha256 (GCC 14, x86-64).
+
+Run it like any Drama 3 GGUF: `--model models/drama-3-experts-Q4_K-dense-Q4_K-tower-Q8_0.gguf` (see
+[the model guide](docs/models/fish_drama3.md)).
 
 ## GigaEdge TTS
 
