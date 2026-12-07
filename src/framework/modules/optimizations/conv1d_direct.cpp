@@ -260,6 +260,57 @@ void repeat(Isa isa, const float * src, float * out, int64_t n, int64_t s) {
     repeat_scalar(src, out, n, s);
 }
 
+// Snake, dst[i] = v + sin(a v)^2 / a. sin(z)^2 = sin(r)^2 for r = z - n pi (the sign of sin drops out), r in
+// [-pi/2, pi/2] by Cody-Waite reduction, then the Taylor series to r^13 (truncation < 1e-8 at pi/2).
+void snake_scalar(const float * src, float * dst, int64_t n, float a) {
+    for (int64_t i = 0; i < n; ++i) {
+        const float s = std::sin(a * src[i]);
+        dst[i] = src[i] + s * s / a;
+    }
+}
+
+#ifdef ENGINE_CONV1D_DIRECT_X86
+__attribute__((target("avx512f"))) inline __m512 snake512(__m512 v, __m512 va) {
+    const __m512 z = _mm512_mul_ps(va, v);
+    const __m512 k = _mm512_roundscale_ps(_mm512_mul_ps(z, _mm512_set1_ps(0.31830988618379067F)),
+                                          _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m512 r = _mm512_fnmadd_ps(k, _mm512_set1_ps(3.140625F), z);
+    r = _mm512_fnmadd_ps(k, _mm512_set1_ps(9.67502593994140625e-4F), r);
+    r = _mm512_fnmadd_ps(k, _mm512_set1_ps(1.509957990978376432e-7F), r);
+    const __m512 r2 = _mm512_mul_ps(r, r);
+    __m512 p = _mm512_set1_ps(1.6059043836821613e-10F);              // 1/13!
+    p = _mm512_fmadd_ps(p, r2, _mm512_set1_ps(-2.5052108385441720e-08F)); // -1/11!
+    p = _mm512_fmadd_ps(p, r2, _mm512_set1_ps(2.7557319223985893e-06F));  // 1/9!
+    p = _mm512_fmadd_ps(p, r2, _mm512_set1_ps(-1.9841269841269841e-04F)); // -1/7!
+    p = _mm512_fmadd_ps(p, r2, _mm512_set1_ps(8.3333333333333333e-03F));  // 1/5!
+    p = _mm512_fmadd_ps(p, r2, _mm512_set1_ps(-1.6666666666666667e-01F)); // -1/3!
+    const __m512 s = _mm512_fmadd_ps(_mm512_mul_ps(p, r2), r, r);
+    return _mm512_add_ps(v, _mm512_div_ps(_mm512_mul_ps(s, s), va));
+}
+
+__attribute__((target("avx512f"))) void snake_avx512(const float * src, float * dst, int64_t n, float a) {
+    const __m512 va = _mm512_set1_ps(a);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        _mm512_storeu_ps(dst + i, snake512(_mm512_loadu_ps(src + i), va));
+    }
+    if (i < n) {
+        const __mmask16 m = static_cast<__mmask16>((1U << (n - i)) - 1U);
+        _mm512_mask_storeu_ps(dst + i, m, snake512(_mm512_maskz_loadu_ps(m, src + i), va));
+    }
+}
+#endif
+
+void copy_pre(Isa isa, const Params & p, int64_t ci, const float * src, float * dst, int64_t n) {
+    if (p.pre_snake_alpha != nullptr) {
+#ifdef ENGINE_CONV1D_DIRECT_X86
+        if (isa == Isa::Avx512) return snake_avx512(src, dst, n, p.pre_snake_alpha[ci]);
+#endif
+        return snake_scalar(src, dst, n, p.pre_snake_alpha[ci]);
+    }
+    copy_act(isa, src, dst, n, p.pre_slope);
+}
+
 // One input row of the virtual input [pad_left zeros][state][pre(x)][pad_right zeros...]; columns [v0, v0 + n),
 // zero past the end.
 void gather_row(Isa isa, const Operands & o, int64_t ci, int64_t v0, int64_t n, float * out) {
@@ -275,12 +326,17 @@ void gather_row(Isa isa, const Operands & o, int64_t ci, int64_t v0, int64_t n, 
     for (; c < n && v0 + c < l0; ++c) {
         out[c] = 0.0F;
     }
+    if (p.pre_snake_alpha != nullptr && c < n && v0 + c < l1) {
+        const int64_t s_end = std::min(n, l1 - v0);
+        copy_pre(isa, p, ci, ss + (v0 + c - l0), out + c, s_end - c);
+        c = s_end;
+    }
     for (; c < n && v0 + c < l1; ++c) {
         out[c] = ss[v0 + c - l0];
     }
     const int64_t x_end = std::min(n, l2 - v0);
     if (c < x_end) {
-        copy_act(isa, xs + (v0 + c - l1), out + c, x_end - c, p.pre_slope);
+        copy_pre(isa, p, ci, xs + (v0 + c - l1), out + c, x_end - c);
         c = x_end;
     }
     if (c < n) {

@@ -86,6 +86,9 @@ struct Params {
     // fp16_chunk input-channel x tap products (0 = default 64), then added into F32. Tile 8 output channels x 32 steps.
     bool fp16 = false;
     int64_t fp16_chunk = 0;
+    // Snake applied to x (and the state) as it is gathered, y = v + sin(a v)^2 / a with a = pre_snake_alpha[ci]
+    // (host F32 [IC], must outlive the graph); null = none. Not combined with pre_slope. Vectorized sin (a few ulp).
+    const float * pre_snake_alpha = nullptr;
 };
 
 // Fork patch: AMX-BF16 for conv1d_direct. True when this build and CPU can run it (core::amx::bf16_available(), so
