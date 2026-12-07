@@ -81,6 +81,11 @@ struct Params {
     // rounded to BF16 as it is gathered, F32 accumulation; gather, bias, activations and residual as above. Not
     // bit-exact with the F32 kernels, so a model turns it on per convolution.
     bool amx = false;
+    // Native AVX512-FP16 (Conv1d only, fp16_available()): packed_weight from
+    // pack_weight_fp16 (F16), the input converted to F16 as it is gathered, products accumulated in FP16 over
+    // fp16_chunk input-channel x tap products (0 = default 64), then added into F32. Tile 8 output channels x 32 steps.
+    bool fp16 = false;
+    int64_t fp16_chunk = 0;
 };
 
 // Fork patch: AMX-BF16 for conv1d_direct. True when this build and CPU can run it (core::amx::bf16_available(), so
@@ -89,6 +94,12 @@ bool amx_available();
 
 // Shapes the AMX kernel takes: Conv1d with out_channels % 16 == 0 (input channels are zero-padded to a multiple of 32).
 bool amx_supported(int64_t in_channels, int64_t out_channels);
+
+// AVX512-FP16 path. True when this build and CPU have AVX512-FP16.
+bool fp16_available();
+
+// Conv1d weight [OC][IC][K] (PyTorch order) -> [ceil(OC/8)][IC][K][8] F16 bits (round to nearest), zero-padded.
+std::vector<uint16_t> pack_weight_fp16(const float * weight, int64_t out_channels, int64_t in_channels, int64_t kernel);
 
 // Conv1d weight [OC][IC][K] (PyTorch order) -> [OC][K][ICp] BF16 bits (round to nearest even), ICp = IC rounded up to 32,
 // zero-padded: rows of the AMX A tiles.
