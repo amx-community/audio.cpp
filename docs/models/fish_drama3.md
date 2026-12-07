@@ -355,8 +355,20 @@ space for both files during conversion. The intermediate archive is retained.
 An existing intermediate can be reused with `--input-gguf` in place of `--output`.
 `--expert-type` selects the routed expert format; `--backbone-type` selects other
 backbone matrices; `--embedding-type` selects the text embedding format. Keep the
-embedding at a CUDA-supported lookup type such as Q8_0 or Q4_0. Conversion uses
-CPU PyTorch dependencies managed by uv and does not load weights onto a GPU.
+embedding at a CUDA-supported lookup type such as Q8_0 or Q4_0. `--dense-type`
+selects the large dense backbone projections (attention, linear attention and
+shared expert) separately; routers, small gates and the output head keep
+`--backbone-type`. `--tower-type q8_0` quantizes the audio tower projections
+and heads; its embedding tables stay F16. Conversion uses CPU PyTorch
+dependencies managed by uv and does not load weights onto a GPU.
+
+`--low-disk` quantizes the expert banks a few layers at a time with
+`audiocpp_gguf` before they enter the intermediate, which then takes about
+25 GiB instead of 68 GiB with Q4_K experts. The package step copies them
+unchanged, so the package is byte-identical. Such an intermediate is tied to
+its expert type. The package step reads only the small files of the
+checkpoint, so its weights can be deleted between `--output` and
+`--input-gguf` runs.
 
 ## Disk-backed experts
 
