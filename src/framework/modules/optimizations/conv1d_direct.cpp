@@ -606,6 +606,127 @@ void compute_amx(const Operands & o, ggml_tensor * dst, int ith, int nth) {
 
 #endif
 
+
+// ---- native AVX512-FP16 tiles ----
+//
+// Sapphire Rapids has FP16 FMA (vfmadd231ph, 32 lanes) but no FP16-in / F32-accumulate dot instruction, so a tile of
+// 8 output channels x 32 steps accumulates `chunk` input-channel x tap products in FP16 registers and then adds them,
+// converted, into F32 accumulators. The input of a time chunk is gathered as conv1d_direct does and converted to F16
+// rows [IC][ld]; weights are packed [ceil(OC/8)][IC][K][8] F16.
+
+bool has_avx512fp16() {
+#ifdef ENGINE_CONV1D_DIRECT_X86
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx512fp16") && __builtin_cpu_supports("avx512bw");
+#else
+    return false;
+#endif
+}
+
+#ifdef ENGINE_CONV1D_DIRECT_X86
+
+__attribute__((target("avx512f"))) void f32_to_f16_row(const float * a, uint16_t * out, int64_t n) {
+    for (int64_t t = 0; t < n; t += 16) {
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(out + t),
+                            _mm512_cvtps_ph(_mm512_loadu_ps(a + t), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    }
+}
+
+__attribute__((target("avx512f,avx512bw,avx512fp16,avx512vl"))) void fp16_tile(const uint16_t * xh, int64_t ld,
+                                                                              const uint16_t * wg, int64_t IC, int64_t K,
+                                                                              int64_t D, int64_t chunk_ic, float * acc) {
+    __m512 f[16];
+    for (int i = 0; i < 16; ++i) f[i] = _mm512_setzero_ps();
+    for (int64_t c0 = 0; c0 < IC; c0 += chunk_ic) {
+        const int64_t c1 = std::min(IC, c0 + chunk_ic);
+        __m512h h0 = _mm512_setzero_ph(), h1 = _mm512_setzero_ph(), h2 = _mm512_setzero_ph(), h3 = _mm512_setzero_ph();
+        __m512h h4 = _mm512_setzero_ph(), h5 = _mm512_setzero_ph(), h6 = _mm512_setzero_ph(), h7 = _mm512_setzero_ph();
+        for (int64_t ic = c0; ic < c1; ++ic) {
+            const uint16_t * xr = xh + ic * ld;
+            const uint16_t * w = wg + ic * K * kGroup;
+            for (int64_t j = 0; j < K; ++j, w += kGroup) {
+                const __m512h xv = _mm512_castsi512_ph(_mm512_loadu_si512(xr + j * D));
+                h0 = _mm512_fmadd_ph(xv, _mm512_castsi512_ph(_mm512_set1_epi16(static_cast<short>(w[0]))), h0);
+                h1 = _mm512_fmadd_ph(xv, _mm512_castsi512_ph(_mm512_set1_epi16(static_cast<short>(w[1]))), h1);
+                h2 = _mm512_fmadd_ph(xv, _mm512_castsi512_ph(_mm512_set1_epi16(static_cast<short>(w[2]))), h2);
+                h3 = _mm512_fmadd_ph(xv, _mm512_castsi512_ph(_mm512_set1_epi16(static_cast<short>(w[3]))), h3);
+                h4 = _mm512_fmadd_ph(xv, _mm512_castsi512_ph(_mm512_set1_epi16(static_cast<short>(w[4]))), h4);
+                h5 = _mm512_fmadd_ph(xv, _mm512_castsi512_ph(_mm512_set1_epi16(static_cast<short>(w[5]))), h5);
+                h6 = _mm512_fmadd_ph(xv, _mm512_castsi512_ph(_mm512_set1_epi16(static_cast<short>(w[6]))), h6);
+                h7 = _mm512_fmadd_ph(xv, _mm512_castsi512_ph(_mm512_set1_epi16(static_cast<short>(w[7]))), h7);
+            }
+        }
+        const __m512h hs[8] = {h0, h1, h2, h3, h4, h5, h6, h7};
+        for (int o = 0; o < 8; ++o) {
+            const __m512i bits = _mm512_castph_si512(hs[o]);
+            f[2 * o] = _mm512_add_ps(f[2 * o], _mm512_cvtxph_ps(_mm256_castsi256_ph(_mm512_castsi512_si256(bits))));
+            f[2 * o + 1] = _mm512_add_ps(f[2 * o + 1],
+                                         _mm512_cvtxph_ps(_mm256_castsi256_ph(_mm512_extracti64x4_epi64(bits, 1))));
+        }
+    }
+    for (int o = 0; o < 8; ++o) {
+        _mm512_storeu_ps(acc + o * 32, f[2 * o]);
+        _mm512_storeu_ps(acc + o * 32 + 16, f[2 * o + 1]);
+    }
+}
+
+void compute_fp16(const Operands & o, ggml_tensor * dst, int ith, int nth) {
+    const Params & p = *o.p;
+    const int64_t IC = p.in_channels, OC = p.out_channels, K = o.taps, D = o.step, span = o.span;
+    const int64_t T_out = dst->ne[0];
+    const int64_t bt = 32, n_og = (OC + kGroup - 1) / kGroup, n_tb = (T_out + bt - 1) / bt;
+    const int64_t chunk_ic = std::max<int64_t>(1, (p.fp16_chunk > 0 ? p.fp16_chunk : 64) / K);
+    // time chunks: the F16 input of a chunk within ~256 KB; a unit = one chunk x one 8-channel group, chunk-major
+    const int64_t fit = std::max<int64_t>(1, (131072 / IC - span - 32) / bt);
+    const int64_t chunk = std::max<int64_t>(1, std::min<int64_t>({fit, n_tb, n_tb * n_og / (4 * static_cast<int64_t>(nth))}));
+    const int64_t n_chunks = (n_tb + chunk - 1) / chunk;
+    const int64_t n_units = n_chunks * n_og;
+    const int64_t per = (n_units + nth - 1) / nth;
+    const int64_t first = std::min<int64_t>(n_units, static_cast<int64_t>(ith) * per);
+    const int64_t last = std::min<int64_t>(n_units, first + per);
+    if (first >= last) return;
+    const int64_t width = chunk * bt + span;
+    const int64_t ld = (width + 32 + 31) / 32 * 32;  // + 32: a partial last tile reads up to 32 columns past width
+    float * frow = tl_scratch.get(static_cast<size_t>(ld + IC * ld / 2 + 256 + 64));
+    uint16_t * xh = reinterpret_cast<uint16_t *>(frow + ld);
+    float * acc = frow + ld + IC * ld / 2;
+    acc = reinterpret_cast<float *>((reinterpret_cast<std::uintptr_t>(acc) + 63) & ~static_cast<std::uintptr_t>(63));
+    const auto * wp = reinterpret_cast<const uint16_t *>(o.weight);
+    float * out = static_cast<float *>(dst->data);
+    const int64_t ld_out = dst->nb[1] / static_cast<int64_t>(sizeof(float));
+    int64_t gathered = -1;
+    for (int64_t unit = first; unit < last; ++unit) {
+        const int64_t ch = unit / n_og, og = unit % n_og;
+        const int64_t c0 = ch * chunk * bt;
+        if (ch != gathered) {
+            for (int64_t ci = 0; ci < IC; ++ci) {
+                gather_row(Isa::Avx512, o, ci, c0, width, frow);
+                std::memset(frow + width, 0, static_cast<size_t>(ld - width) * sizeof(float));
+                f32_to_f16_row(frow, xh + ci * ld, ld);
+            }
+            gathered = ch;
+        }
+        const uint16_t * wg = wp + og * IC * K * kGroup;
+        for (int64_t sub = 0; sub < chunk; ++sub) {
+            const int64_t t0 = c0 + sub * bt;
+            if (t0 >= T_out) break;
+            fp16_tile(xh + (t0 - c0), ld, wg, IC, K, D, chunk_ic, acc);
+            const int64_t n = std::min(bt, T_out - t0);
+            for (int64_t r = 0; r < kGroup && og * kGroup + r < OC; ++r) {
+                const int64_t co = og * kGroup + r;
+                const float * r_in = o.residual == nullptr
+                                         ? nullptr
+                                         : reinterpret_cast<const float *>(static_cast<const char *>(o.residual->data) +
+                                                                           co * o.residual->nb[1]) + t0;
+                store_row(Isa::Avx512, acc + r * bt, out + co * ld_out + t0, r_in, n,
+                          o.bias == nullptr ? 0.0F : o.bias[co], p.post_slope);
+            }
+        }
+    }
+}
+
+#endif
+
 bool amx_runtime() {
 #ifdef ENGINE_CONV1D_DIRECT_AMX
     static const bool on = has_avx512() && core::amx::bf16_available();
@@ -653,6 +774,12 @@ void compute(ggml_tensor * dst, int ith, int nth, void * userdata) {
         o.step = p.dilation;
     }
     o.span = (o.taps - 1) * o.step;
+#ifdef ENGINE_CONV1D_DIRECT_X86
+    if (p.fp16) {
+        compute_fp16(o, dst, ith, nth);
+        return;
+    }
+#endif
 #ifdef ENGINE_CONV1D_DIRECT_AMX
     if (p.amx) {
         compute_amx(o, dst, ith, nth);
@@ -899,6 +1026,22 @@ bool amx_available() {
     return amx_runtime();
 }
 
+bool fp16_available() {
+    static const bool on = has_avx512fp16();
+    return on;
+}
+
+std::vector<uint16_t> pack_weight_fp16(const float * weight, int64_t out_channels, int64_t in_channels, int64_t kernel) {
+    const int64_t groups = (out_channels + kGroup - 1) / kGroup;
+    std::vector<uint16_t> out(static_cast<size_t>(groups * in_channels * kernel * kGroup), 0);
+    for (int64_t o = 0; o < out_channels; ++o)
+        for (int64_t i = 0; i < in_channels; ++i)
+            for (int64_t k = 0; k < kernel; ++k)
+                out[static_cast<size_t>((((o / kGroup) * in_channels + i) * kernel + k) * kGroup + o % kGroup)] =
+                    ggml_fp32_to_fp16(weight[(o * in_channels + i) * kernel + k]);
+    return out;
+}
+
 bool amx_supported(int64_t in_channels, int64_t out_channels) {
     return in_channels > 0 && out_channels > 0 && out_channels % 16 == 0;
 }
@@ -1041,7 +1184,11 @@ ggml_tensor * conv(ggml_context * ctx, ggml_tensor * x, ggml_tensor * state, ggm
                   ggml_nelements(packed_weight) != p.out_channels * p.kernel * ((p.in_channels + 31) / 32 * 32))) {
         throw std::runtime_error("conv1d_direct: AMX path unavailable or wrong packed weight");
     }
-    if (x->type != GGML_TYPE_F32 || (!p.amx && packed_weight->type != GGML_TYPE_F32) || x->ne[1] != p.in_channels ||
+    if (p.fp16 && (!fp16_available() || p.amx || p.transposed || packed_weight->type != GGML_TYPE_F16 ||
+                   ggml_nelements(packed_weight) != ((p.out_channels + kGroup - 1) / kGroup) * p.in_channels * p.kernel * kGroup)) {
+        throw std::runtime_error("conv1d_direct: FP16 path unavailable or wrong packed weight");
+    }
+    if (x->type != GGML_TYPE_F32 || (!p.amx && !p.fp16 && packed_weight->type != GGML_TYPE_F32) || x->ne[1] != p.in_channels ||
         x->nb[0] != sizeof(float) || (x->ne[2] * x->ne[3]) != 1) {
         throw std::runtime_error("conv1d_direct: x must be F32 [T, IC] with contiguous rows");
     }
@@ -1069,7 +1216,7 @@ ggml_tensor * conv(ggml_context * ctx, ggml_tensor * x, ggml_tensor * state, ggm
     if (T_out <= 0) {
         throw std::runtime_error("conv1d_direct: empty output");
     }
-    if ((!p.amx && ggml_nelements(packed_weight) != weights) || !ggml_is_contiguous(packed_weight)) {
+    if ((!p.amx && !p.fp16 && ggml_nelements(packed_weight) != weights) || !ggml_is_contiguous(packed_weight)) {
         throw std::runtime_error("conv1d_direct: packed weight size mismatch");
     }
     if (bias != nullptr && (bias->type != GGML_TYPE_F32 || ggml_nelements(bias) != p.out_channels ||
