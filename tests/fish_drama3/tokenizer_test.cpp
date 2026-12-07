@@ -69,6 +69,46 @@ int main(int argc, char ** argv) {
             throw std::runtime_error("drop the latest automatic turn before the anchor");
         if (drama::build_drama3_prompt(assets, tokenizer, next_text, {reference}, {explicit_take}, generated, mandatory.size()) != mandatory)
             throw std::runtime_error("drop only automatic history when necessary");
+        // History prefill resumes the next chunk at stable_end: every row before it must
+        // repeat in the following chunk, and the row there must start a new turn.
+        const auto stable_prompt = [&](const std::string & value, const std::vector<drama::Drama3Take> & refs,
+                                       const std::vector<drama::Drama3Take> & taken, const std::vector<drama::Drama3Take> & made,
+                                       size_t limit, size_t & stable) {
+            return drama::build_drama3_prompt(assets, tokenizer, value, refs, taken, made, limit, nullptr, &stable);
+        };
+        const auto repeats = [](const std::vector<drama::Drama3Frame> & earlier, size_t stable,
+                                const std::vector<drama::Drama3Frame> & later) {
+            return stable < earlier.size() && stable <= later.size() &&
+                std::equal(earlier.begin(), earlier.begin() + stable, later.begin());
+        };
+        const auto unlimited = std::numeric_limits<size_t>::max();
+        size_t chunk0_stable = 0, chunk1_stable = 0, chunk2_stable = 0, chunk3_stable = 0;
+        const auto chunk0 = stable_prompt("Chunk zero.", {reference}, {}, {}, unlimited, chunk0_stable);
+        const auto chunk1 = stable_prompt("Chunk one.", {reference}, {}, {first_take}, unlimited, chunk1_stable);
+        const auto chunk2 = stable_prompt("Chunk two.", {reference}, {}, {first_take, middle_take}, unlimited, chunk2_stable);
+        const auto chunk3 = stable_prompt("Chunk three.", {reference}, {}, {first_take, middle_take, latest_take},
+            unlimited, chunk3_stable);
+        if (chunk0_stable != changed_reference_end || chunk1_stable <= chunk0_stable ||
+            chunk2_stable != chunk1_stable || chunk3_stable != chunk1_stable ||
+            !repeats(chunk0, chunk0_stable, chunk1) || !repeats(chunk1, chunk1_stable, chunk2) ||
+            !repeats(chunk2, chunk2_stable, chunk3) || chunk1[chunk1_stable][0] != start_user.front()) {
+            throw std::runtime_error("the stable prefix must end after the references and the first generated take");
+        }
+        size_t explicit_stable = 0, explicit_next_stable = 0;
+        const auto with_explicit = stable_prompt(next_text, {reference}, {explicit_take}, {}, unlimited, explicit_stable);
+        const auto with_explicit_next = stable_prompt("Other text.", {reference}, {explicit_take}, {first_take},
+            unlimited, explicit_next_stable);
+        if (explicit_stable <= reference_end || explicit_next_stable <= explicit_stable ||
+            !repeats(with_explicit, explicit_stable, with_explicit_next) || !repeats(with_explicit, explicit_stable, mandatory)) {
+            throw std::runtime_error("explicit history must belong to the stable prefix");
+        }
+        size_t fitted_stable = 0, dropped_stable = 0;
+        const auto fitted = stable_prompt(next_text, {reference}, {explicit_take}, generated, anchor.size(), fitted_stable);
+        const auto dropped = stable_prompt(next_text, {reference}, {explicit_take}, generated, mandatory.size(), dropped_stable);
+        if (fitted != anchor || fitted_stable >= fitted.size() || fitted[fitted_stable][0] != start_user.front() ||
+            !repeats(anchor, fitted_stable, full) || dropped != mandatory || dropped_stable != explicit_stable) {
+            throw std::runtime_error("the stable prefix must follow the takes that fit the context");
+        }
         bool overflow_rejected = false;
         try { drama::build_drama3_prompt(assets, tokenizer, next_text, {reference}, {explicit_take}, generated, mandatory.size() - 1); }
         catch (const engine::runtime::CapacityError &) { overflow_rejected = true; }
@@ -100,7 +140,7 @@ int main(int argc, char ** argv) {
             throw std::runtime_error("tokenizer recovery failed");
         }
         std::cout << "reference_vectors_exact=" << passed
-                  << " malformed_utf8_rejected=" << invalid.size() << " recovery=true\n";
+                  << " malformed_utf8_rejected=" << invalid.size() << " recovery=true stable_prefix=true\n";
     } catch (const std::exception & error) {
         std::cerr << error.what() << '\n';
         return 1;
