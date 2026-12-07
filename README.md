@@ -61,6 +61,8 @@ and TTS for a personal voice assistant.
 | AMX flash attention | on by default with AMX-BF16; `GGML_FA_AMX=0` turns it off | Q·Kᵀ and softmax·V of the tiled CPU flash attention on AMX-BF16 tiles |
 | AMX Conv1d for HiFT | on by default with AMX-BF16; `AUDIOCPP_HIFT_AMX=0` turns it off | stride-1 Conv1d of the HiFT vocoder on AMX-BF16 tiles, no im2col |
 | AMX for GigaEdge TTS | opt-in: `--session-option gigaedge_tts.conv1d_amx=true` (CLI and server) or `AUDIOCPP_GIGAEDGE_AMX=1` | the wide flow and decoder convolutions on AMX-BF16 tiles: ×1.4–1.55 on 1 thread, ×1.16–1.20 on 8; not bit-exact, so off by default; see [below](#gigaedge-tts) |
+| AMX for the Fish DAC codec | on by default with AMX-BF16; `AUDIOCPP_FISH_CODEC_AMX=0` turns it off, `AUDIOCPP_FISH_CODEC_FP16=1` takes the AVX512-FP16 tiles instead | the waveform decoder of the Fish DAC codec (Fish Audio Drama 3, `fish_drama3`) on `conv1d_direct`: Conv1d on AMX-BF16 tiles, ConvTranspose1d in polyphase form, the Snakes in the input gather; the codec 21 → 2 ms per audio frame, see [below](#fish-dac-codec) |
+| Convolution bias by broadcast | always (CPU) | Conv1d / ConvTranspose1d add an F32 bias by broadcasting instead of `ggml_repeat` + add; the output is bit-identical. The repeats were 26 % of the Fish DAC decoder |
 | RoPE memo | `GGML_ROPE_MEMO=1` (opt-in, not AMX) | caches RoPE sin/cos rows that DiT models recompute in every layer and step |
 | GigaAM-v4 beyond upstream | `head=both`, `hotwords`, `gigaam_asr.vad_model_path=gigaam-v4-vad.gguf`, `beam_size`, … | word confidence, the `ctc` revision, both heads, hotwords, `transcribe_longform` segmentation, beam search, the checkpoint's F16 RoPE tables; see [below](#gigaam-v4) |
 | Plain Whisper | upstream since [#1553](https://github.com/0xShug0/audio.cpp/pull/1553): packages `whisper_large_v3_turbo_q8_0` and `thewhisper_large_v3_turbo_q8_0` of the `crisperwhisper` family | the fork adds the FLEURS WER of both on the model page, ru / en: turbo 4.42 / 4.34 %, TheWhisper 3.93 / 4.10 % (CUDA; Russian with ё folded into е); see [the model page](docs/models/crisperwhisper.md#plain-whisper-checkpoints). On long recordings on the CPU we recommend TheWhisper, see [below](#whisper-on-long-recordings) |
@@ -84,6 +86,7 @@ value; `1` keeps working as before.
 | AMX weight buffer | AMX-INT8 | `AUDIOCPP_AMX_STORES=0` | Q8_0 matrices of `gigaam_asr.weights` (GigaAM v3, v4, Multilingual-v2), `crisperwhisper.weights` (Whisper, CrisperWhisper) and `cosyvoice3.flow.dit.weights` (the CosyVoice3 flow): the stores measured to gain. `AUDIOCPP_AMX_STORES=<store>[,<store>…]` or `all` names the stores as before; `all` is slower for CosyVoice3, whose autoregressive decoder and speech tokenizer run one token at a time. The log says `[amx] <store>: N Q8_0 tensors, … MiB in the AMX buffer` |
 | AMX flash attention | AMX-BF16 | `GGML_FA_AMX=0` | the tiled CPU flash attention (64 or more query rows, F16/F32 K and V, head sizes divisible by 32) of every model that does not ask for F32 attention: the Whisper encoder (the fork asks for default precision there on the CPU backend) and the CosyVoice3 flow DiT. GigaAM asks for F32 and is not affected |
 | AMX Conv1d for HiFT | AMX-BF16 | `AUDIOCPP_HIFT_AMX=0` | the stride-1 convolutions of the HiFT vocoder (CosyVoice3) on the CPU backend; off, they run on upstream's direct F32 kernel (`cosyvoice3.conv1d_direct`) |
+| AMX for the Fish DAC codec | AMX-BF16 | `AUDIOCPP_FISH_CODEC_AMX=0` | the decoder convolutions of the Fish DAC codec (`fish_drama3`) on the CPU backend: 25 Conv1d and 6 ConvTranspose1d (polyphase); the last conv (96 → 1, no AMX shape) on the AVX512-FP16 tiles where the CPU has them. Off, the F16 graph runs (im2col + GEMM, `ggml_conv_transpose_1d`) |
 | every AMX path | | `AUDIOCPP_AMX=0` | |
 
 The AMX paths are CPU-only: other backends never take them. `GGML_ROPE_MEMO` stays opt-in: it is not an AMX path, it keeps
@@ -126,6 +129,40 @@ and off.
 On a CPU without AMX (Ryzen 9 5950X, AVX2, 14 threads) nothing switches on, and the texts and times are those of the previous
 build: GigaAM-v4 offline (10 min, Q8_0 and F16) and streaming (5 min, 320 ms), Whisper large-v3-turbo (5 min) and GigaEdge
 TTS give byte-identical output; GigaAM Q8_0 10.09 → 10.06 s, F16 8.23 → 8.29 s (12 interleaved pairs), Whisper 51.79 → 51.75 s.
+
+## Fish DAC codec
+
+**The codec of Fish Audio Drama 3 on CPU, ×10.** On a CPU session the F16 waveform decoder of the Fish DAC codec took
+30 % of Drama 3's time (21 ms per 46.4 ms audio frame on a Xeon Gold 5412U, 24 threads), and it was not F16 arithmetic
+that cost: `ggml_repeat` of the convolution biases took 26 % of it, the naive `ggml_conv_transpose_1d` 28 %, im2col
+18 %. The fork adds the bias by broadcasting (bit-identical) and runs the decoder convolutions on `conv1d_direct`:
+
+- each stride-1 Conv1d with OC % 16 == 0 and IC ≥ 32 (25 of them) on AMX-BF16 tiles, weights packed to BF16 at load time;
+- each ConvTranspose1d (2 upsamplers, 4 decoder blocks; K = 2s) in polyphase form: a stride-1 Conv1d with K/s taps and
+  s·OC outputs over the input padded by K/s − 1 frames (or the stream history), the s phases interleaved afterwards;
+- the Snake in front of each of these convolutions inside the input gather, the residual add in the store;
+- the last conv (96 → 1) on AVX512-FP16 tiles.
+
+Xeon Gold 5412U, 24 threads, offline, Q4_K_S package, seed 123; a short Russian set (two phrases with the default voice,
+one cloned; 866 frames), real-time factor without the warm-up requests:
+
+| | F16 graph (before) | bias by broadcast (`AUDIOCPP_FISH_CODEC_AMX=0`) | AMX (default) | `AUDIOCPP_FISH_CODEC_FP16=1` |
+|---|---|---|---|---|
+| codec, ms per audio frame | 20.4–21.9 | 14.5–15.5 | 1.8–2.1 | 3.6–3.7 |
+| real-time factor, short set | 1.47–1.50 | 1.33–1.37 | 1.07–1.15 | 1.09–1.11 |
+| real-time factor, 444-character text in 4 chunks, plain and cloned | 1.64 | | 1.22 | |
+
+The rest of a frame is the A3B backbone step (24 ms) and the codebook tower (13.5 ms), so Drama 3 is still slower than
+real time on this CPU.
+
+**Sound.** The codes do not change (the codec runs after generation), so the audio can be compared sample by sample with
+the F16 graph: SNR 42–47 dB with AMX on the short set, 43.7–45.5 dB on the long text, 43.7–44.6 dB with two more cloned
+voices, 43.4–44.6 dB through the server's streaming route; 48–53 dB with `AUDIOCPP_FISH_CODEC_FP16=1`. GigaAM-v4
+transcripts of all of them have the same words as those of the F16 graph (only punctuation moves). The server returns the
+same samples as the CLI, and its streaming route with AMX has an SNR of 46 dB against the offline output with AMX (the F16 graph's
+own stream-vs-offline difference is 54–56 dB). With `AUDIOCPP_FISH_CODEC_AMX=0` or `AUDIOCPP_AMX=0` the WAVs are byte for
+byte those of the build before the change. Not run on a CPU without AMX: the model needs about 25 GB of RAM, more than our
+AVX2 machine has; there the codec takes the same stock path as with `AUDIOCPP_AMX=0`.
 
 ## GigaEdge TTS
 
