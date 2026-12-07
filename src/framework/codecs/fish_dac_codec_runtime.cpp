@@ -11,6 +11,8 @@
 #include "engine/framework/modules/attention/streaming_frame_attention_cache.h"
 #include "engine/framework/modules/conditioning_modules.h"
 #include "engine/framework/modules/conv_modules.h"
+#include "engine/framework/modules/optimizations/conv1d_direct.h"
+#include "engine/framework/core/amx.h"
 #include "engine/framework/modules/linear_module.h"
 #include "engine/framework/modules/lookup_modules.h"
 #include "engine/framework/modules/norm_modules.h"
@@ -29,6 +31,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <cstdio>
+#include <unordered_map>
 #include <condition_variable>
 #include <exception>
 #include <mutex>
@@ -212,7 +219,80 @@ struct QuantizerUnitWeights {
     core::TensorValue normalized_codebook;
 };
 
+// Fork patch: the decoder convolutions on CPU through conv1d_direct, on AMX-BF16 tiles by default where the CPU has
+// them. At load time every Conv1d of the waveform decoder (stride 1, OC % 16 == 0, IC >= 32) gets a BF16 copy packed
+// by pack_weight_amx, and every ConvTranspose1d (kernel K = J * s, stride s) its polyphase form: a stride-1 Conv1d
+// with J taps and s * OC outputs, row oc * s + r holding w[ic][oc][(J - 1 - j) * s + r]; the graph interleaves the s
+// phases afterwards. The Snakes in front of these convolutions run in the conv1d_direct gather, the residual add in
+// its store. The last conv (OC = 1) runs on the AVX512-FP16 tiles when the CPU has them. Input rounded to BF16, F32
+// accumulation: not bit-exact with the F16 graph. AUDIOCPP_FISH_CODEC_AMX=0 (or AUDIOCPP_AMX=0) keeps the F16 graph;
+// AUDIOCPP_FISH_CODEC_FP16=1 puts all these convolutions on the AVX512-FP16 tiles instead (closer to F16, slower).
+struct CodecAmxConv {
+    ggml_tensor * weight = nullptr;  // BF16 [OC'][J][ICp]
+    ggml_tensor * bias = nullptr;    // F32 [OC'] or null
+    int64_t in_channels = 0;
+    int64_t out_channels = 0;        // OC' (s * OC for a transposed convolution)
+    int64_t taps = 0;
+    int64_t stride = 1;              // > 1 or transposed: polyphase ConvTranspose1d
+    bool transposed = false;
+    bool fp16 = false;               // AVX512-FP16 tiles instead of AMX (weight F16 [OC'/8][IC][J][8])
+};
+
+struct CodecAmxTable {
+    std::shared_ptr<core::BackendWeightStore> store;
+    std::unordered_map<const ggml_tensor *, CodecAmxConv> convs;
+    // Snake alphas of the decoder (host copies, keyed by the alpha tensor), applied in the conv gather.
+    std::unordered_map<const ggml_tensor *, std::vector<float>> snake_alpha;
+};
+
+// Set while a decode graph is built (one thread builds a graph); the graph owns the conv1d_direct parameters.
+struct CodecAmxBuild {
+    const CodecAmxTable * table = nullptr;
+    std::deque<modules::conv1d_direct::Params> * params = nullptr;
+};
+thread_local CodecAmxBuild * tl_codec_amx = nullptr;
+
+struct CodecAmxBuildGuard {
+    CodecAmxBuild build;
+    CodecAmxBuildGuard(const CodecAmxTable * table, std::deque<modules::conv1d_direct::Params> * params) {
+        build.table = table;
+        build.params = params;
+        if (table != nullptr) tl_codec_amx = &build;
+    }
+    ~CodecAmxBuildGuard() { tl_codec_amx = nullptr; }
+};
+
+const float * codec_snake_find(const modules::Snake1dWeights * snake) {
+    if (snake == nullptr || snake->inverse_alpha || tl_codec_amx == nullptr || tl_codec_amx->table == nullptr) return nullptr;
+    const auto found = tl_codec_amx->table->snake_alpha.find(snake->alpha.tensor);
+    return found == tl_codec_amx->table->snake_alpha.end() ? nullptr : found->second.data();
+}
+
+const CodecAmxConv * codec_amx_find(const ggml_tensor * weight) {
+    if (tl_codec_amx == nullptr || tl_codec_amx->table == nullptr) return nullptr;
+    const auto found = tl_codec_amx->table->convs.find(weight);
+    return found == tl_codec_amx->table->convs.end() ? nullptr : &found->second;
+}
+
+std::vector<float> codec_tensor_f32(const ggml_tensor * tensor) {
+    std::vector<uint8_t> raw(ggml_nbytes(tensor));
+    ggml_backend_tensor_get(tensor, raw.data(), 0, raw.size());
+    const int64_t n = ggml_nelements(tensor);
+    std::vector<float> out(static_cast<size_t>(n));
+    if (tensor->type == GGML_TYPE_F32) {
+        std::memcpy(out.data(), raw.data(), out.size() * sizeof(float));
+    } else if (tensor->type == GGML_TYPE_F16) {
+        ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t *>(raw.data()), out.data(), n);
+    } else if (tensor->type == GGML_TYPE_BF16) {
+        ggml_bf16_to_fp32_row(reinterpret_cast<const ggml_bf16_t *>(raw.data()), out.data(), n);
+    } else {
+        throw std::runtime_error("Fish DAC codec AMX: unsupported conv weight type");
+    }
+    return out;
+}
+
 struct FishCodecWeights {
+    std::shared_ptr<CodecAmxTable> amx;  // decoder convolutions through conv1d_direct (null = F16 graph)
     bool encoder_bf16_compute = false;
     std::shared_ptr<core::BackendWeightStore> store;
     modules::Conv1dWeights encoder_first;
@@ -347,10 +427,49 @@ core::TensorValue causal_conv1d(
     int dilation,
     bool use_bias,
     CodecStreamingState * stream = nullptr,
-    bool bf16_compute = false) {
+    bool bf16_compute = false,
+    const core::TensorValue * residual = nullptr,
+    bool * residual_fused = nullptr,
+    const modules::Snake1dWeights * pre_snake = nullptr) {
     const int64_t effective_kernel = (kernel - 1) * dilation + 1;
     const int64_t left_pad = effective_kernel - stride;
     const int64_t right_pad = extra_padding_for_conv1d(input.shape.dims[2], effective_kernel, stride, left_pad);
+    if (residual_fused != nullptr) *residual_fused = false;
+    const auto * amx = bf16_compute || stride != 1 || input.shape.dims[0] != 1 ? nullptr : codec_amx_find(weights.weight.tensor);
+    const float * snake_alpha = amx != nullptr ? codec_snake_find(pre_snake) : nullptr;
+    if (pre_snake != nullptr && snake_alpha == nullptr) {
+        return causal_conv1d(ctx, modules::Snake1dModule({in_channels}).build(ctx, input, *pre_snake), weights, in_channels,
+                             out_channels, kernel, stride, dilation, use_bias, stream, bf16_compute, residual, residual_fused);
+    }
+    if (amx != nullptr) {
+        // padding and the stream history go in as conv1d_direct operands
+        ggml_tensor * x = stream == nullptr ? input.tensor : stream->with_history(ctx, input, left_pad).tensor;
+        if (x->type != GGML_TYPE_F32) x = ggml_cast(ctx.ggml, x, GGML_TYPE_F32);
+        if (x->nb[0] != sizeof(float)) x = ggml_cont(ctx.ggml, x);
+        modules::conv1d_direct::Params p;
+        p.in_channels = in_channels;
+        p.out_channels = out_channels;
+        p.kernel = kernel;
+        p.dilation = dilation;
+        p.pad_left = stream == nullptr ? left_pad : 0;
+        p.pad_right = stream == nullptr ? right_pad : 0;
+        p.isa = modules::conv1d_direct::Isa::Avx512;
+        p.amx = !amx->fp16;
+        p.fp16 = amx->fp16;
+        p.pre_snake_alpha = snake_alpha;
+        const int64_t t_out = p.pad_left + x->ne[0] + p.pad_right - (kernel - 1) * dilation;
+        ggml_tensor * res = nullptr;
+        if (residual != nullptr && residual->tensor->type == GGML_TYPE_F32 &&
+            residual->tensor->nb[0] == sizeof(float) && residual->shape.dims[2] >= t_out &&
+            residual->shape.dims[1] == out_channels) {
+            res = ggml_view_2d(ctx.ggml, residual->tensor, t_out, out_channels, residual->tensor->nb[1], 0);
+            if (residual_fused != nullptr) *residual_fused = true;
+        }
+        tl_codec_amx->params->push_back(p);
+        auto * y = modules::conv1d_direct::conv(ctx.ggml, x, nullptr, amx->weight, use_bias ? amx->bias : nullptr, res,
+                                                &tl_codec_amx->params->back());
+        return core::wrap_tensor(y, core::TensorShape::from_dims({1, out_channels, t_out}), GGML_TYPE_F32);
+    }
     auto padded = stream == nullptr ? causal_pad(ctx, input, left_pad, right_pad)
                                     : stream->with_history(ctx, input, left_pad);
     return modules::Conv1dModule({
@@ -399,9 +518,47 @@ core::TensorValue causal_conv_transpose1d(
     int64_t kernel,
     int stride,
     bool use_bias,
-    CodecStreamingState * stream = nullptr) {
+    CodecStreamingState * stream = nullptr,
+    const modules::Snake1dWeights * pre_snake = nullptr) {
     const int64_t history = stream == nullptr ? 0 : (kernel - 1) / stride;
+    {
+        const int64_t taps = (kernel + stride - 1) / stride;
+        const auto * amx = input.shape.dims[0] != 1 || kernel - stride != stride * (taps - 1) ? nullptr
+                                                                                             : codec_amx_find(weights.weight.tensor);
+        if (pre_snake != nullptr && (amx == nullptr || codec_snake_find(pre_snake) == nullptr)) {
+            return causal_conv_transpose1d(ctx, modules::Snake1dModule({in_channels}).build(ctx, input, *pre_snake), weights,
+                                           in_channels, out_channels, kernel, stride, use_bias, stream);
+        }
+    }
     auto full_input = stream == nullptr ? input : stream->with_history(ctx, input, history);
+    const int64_t taps = (kernel + stride - 1) / stride;
+    if (const auto * amx = input.shape.dims[0] != 1 || kernel - stride != stride * (taps - 1) || history != (stream ? taps - 1 : 0)
+                               ? nullptr : codec_amx_find(weights.weight.tensor)) {
+        // Polyphase ConvTranspose1d. z[m][oc * s + r] = sum_j x[m - j] w[j * s + r] is a stride-1
+        // conv with `taps` taps over x padded by taps - 1 zero frames (or by the stream history); y[m * s + r] = z[m][oc, r].
+        // Equals the slice [start, start + T * s) of the full transposed convolution taken below (pad = K - s).
+        ggml_tensor * x = full_input.tensor;
+        if (x->type != GGML_TYPE_F32) x = ggml_cast(ctx.ggml, x, GGML_TYPE_F32);
+        if (x->nb[0] != sizeof(float)) x = ggml_cont(ctx.ggml, x);
+        modules::conv1d_direct::Params p;
+        p.in_channels = in_channels;
+        p.out_channels = out_channels * stride;
+        p.kernel = taps;
+        p.dilation = 1;
+        p.pad_left = stream == nullptr ? taps - 1 : 0;
+        p.isa = modules::conv1d_direct::Isa::Avx512;
+        p.amx = !amx->fp16;
+        p.fp16 = amx->fp16;
+        p.pre_snake_alpha = codec_snake_find(pre_snake);
+        tl_codec_amx->params->push_back(p);
+        auto * z = modules::conv1d_direct::conv(ctx.ggml, x, nullptr, amx->weight, use_bias ? amx->bias : nullptr, nullptr,
+                                                &tl_codec_amx->params->back());
+        const int64_t frames = z->ne[0];
+        auto * z3 = ggml_reshape_3d(ctx.ggml, z, frames, stride, out_channels);
+        auto * y = ggml_cont(ctx.ggml, ggml_permute(ctx.ggml, z3, 1, 0, 2, 3));
+        y = ggml_reshape_2d(ctx.ggml, y, frames * stride, out_channels);
+        return core::wrap_tensor(y, core::TensorShape::from_dims({1, out_channels, frames * stride}), GGML_TYPE_F32);
+    }
     auto out = modules::ConvTranspose1dModule({
         in_channels,
         out_channels,
@@ -671,17 +828,29 @@ core::TensorValue build_residual_unit(
     int dilation,
     CodecStreamingState * stream = nullptr,
     bool bf16_compute = false) {
+    if (!bf16_compute && tl_codec_amx != nullptr) {
+        // the Snakes go into the gather of the conv1d_direct ops (built as graph nodes where a conv stays F16)
+        bool fused = false;
+        auto y = causal_conv1d(ctx, input, weights.conv1, channels, channels, 7, 1, dilation, true, stream, false, nullptr,
+                               nullptr, &weights.snake1);
+        y = causal_conv1d(ctx, y, weights.conv2, channels, channels, 1, 1, 1, true, nullptr, false, &input, &fused,
+                          &weights.snake2);
+        core::TensorValue x = input;
+        if (x.shape.dims[2] != y.shape.dims[2]) x = slice_frames(ctx, x, 0, y.shape.dims[2]);
+        return fused ? y : modules::AddModule{}.build(ctx, x, y);
+    }
     auto y = modules::Snake1dModule({channels}).build(ctx, input, weights.snake1);
     if (bf16_compute) y = core::wrap_tensor(ggml_round_bf16(ctx.ggml, y.tensor), y.shape, GGML_TYPE_F32);
     y = causal_conv1d(ctx, y, weights.conv1, channels, channels, 7, 1, dilation, true, stream, bf16_compute);
     y = modules::Snake1dModule({channels}).build(ctx, y, weights.snake2);
     if (bf16_compute) y = core::wrap_tensor(ggml_round_bf16(ctx.ggml, y.tensor), y.shape, GGML_TYPE_F32);
-    y = causal_conv1d(ctx, y, weights.conv2, channels, channels, 1, 1, 1, true, nullptr, bf16_compute);
+    bool fused = false;
+    y = causal_conv1d(ctx, y, weights.conv2, channels, channels, 1, 1, 1, true, nullptr, bf16_compute, &input, &fused);
     core::TensorValue x = input;
     if (x.shape.dims[2] != y.shape.dims[2]) {
         x = slice_frames(ctx, x, 0, y.shape.dims[2]);
     }
-    auto out = modules::AddModule{}.build(ctx, x, y);
+    auto out = fused ? y : modules::AddModule{}.build(ctx, x, y);
     if (bf16_compute) out = core::wrap_tensor(ggml_round_bf16(ctx.ggml, out.tensor), out.shape, GGML_TYPE_F32);
     return out;
 }
@@ -837,15 +1006,25 @@ core::TensorValue build_decoder(
     const int strides[] = {8, 8, 4, 2};
     for (size_t index = 0; index < weights.decoder_blocks.size(); ++index) {
         const auto & block = weights.decoder_blocks[index];
-        x = modules::Snake1dModule({channels}).build(ctx, x, block.snake);
-        x = causal_conv_transpose1d(ctx, x, block.conv, channels, channels / 2, 2 * strides[index], strides[index], true, stream);
+        if (tl_codec_amx != nullptr) {
+            x = causal_conv_transpose1d(ctx, x, block.conv, channels, channels / 2, 2 * strides[index], strides[index], true,
+                                        stream, &block.snake);
+        } else {
+            x = modules::Snake1dModule({channels}).build(ctx, x, block.snake);
+            x = causal_conv_transpose1d(ctx, x, block.conv, channels, channels / 2, 2 * strides[index], strides[index], true, stream);
+        }
         channels /= 2;
         x = build_residual_unit(ctx, x, block.residual1, channels, 1, stream);
         x = build_residual_unit(ctx, x, block.residual3, channels, 3, stream);
         x = build_residual_unit(ctx, x, block.residual9, channels, 9, stream);
     }
-    x = modules::Snake1dModule({channels}).build(ctx, x, weights.decoder_final_snake);
-    x = causal_conv1d(ctx, x, weights.decoder_final, channels, 1, 7, 1, 1, true, stream);
+    if (tl_codec_amx != nullptr) {
+        x = causal_conv1d(ctx, x, weights.decoder_final, channels, 1, 7, 1, 1, true, stream, false, nullptr, nullptr,
+                          &weights.decoder_final_snake);
+    } else {
+        x = modules::Snake1dModule({channels}).build(ctx, x, weights.decoder_final_snake);
+        x = causal_conv1d(ctx, x, weights.decoder_final, channels, 1, 7, 1, 1, true, stream);
+    }
     return modules::TanhModule{}.build(ctx, x);
 }
 
@@ -1128,6 +1307,130 @@ QuantizerUnitWeights load_quantizer_unit(
     return out;
 }
 
+// The [amx] lines go to the engine log when one is set up, else to stderr (as the AMX weight stores do).
+void codec_amx_note(const std::string & line) {
+    if (debug::log_enabled()) {
+        debug::log_message(debug::LogLevel::Info, line);
+    } else {
+        std::fprintf(stderr, "%s\n", line.c_str());
+    }
+}
+
+// Pack the decoder convolutions for conv1d_direct (see CodecAmxConv). Called after the weight store is uploaded.
+void build_codec_amx(FishCodecWeights & weights, ggml_backend_t backend, core::BackendType backend_type) {
+    if (backend_type != core::BackendType::Cpu) return;
+    const auto amx_env = core::amx::env_switch("AUDIOCPP_FISH_CODEC_AMX");
+    const bool use_fp16 = core::amx::env_switch("AUDIOCPP_FISH_CODEC_FP16") == core::amx::Switch::On;
+    if (amx_env == core::amx::Switch::Off || core::amx::switched_off()) return;
+    if (!(use_fp16 ? modules::conv1d_direct::fp16_available() : modules::conv1d_direct::amx_available())) {
+        if (amx_env == core::amx::Switch::On || use_fp16) {
+            codec_amx_note(use_fp16 ? "[amx] fish_dac: AUDIOCPP_FISH_CODEC_FP16 needs a CPU with AVX512-FP16; decoder stays F16"
+                                    : "[amx] fish_dac: AUDIOCPP_FISH_CODEC_AMX needs a CPU with AMX-BF16; decoder stays F16");
+        }
+        return;
+    }
+    auto table = std::make_shared<CodecAmxTable>();
+    table->store = std::make_shared<core::BackendWeightStore>(backend, backend_type, "Fish DAC codec AMX", size_t{1} << 20);
+    int convs = 0, transposed = 0;
+    auto add_bias = [&](CodecAmxConv & ac, const std::optional<core::TensorValue> & bias, int64_t oc, int64_t repeat) {
+        if (!bias) return;
+        const auto b = codec_tensor_f32(bias->tensor);
+        if (static_cast<int64_t>(b.size()) != oc) throw std::runtime_error("Fish DAC codec AMX: bias size");
+        std::vector<float> expanded(static_cast<size_t>(oc * repeat));
+        for (int64_t o = 0; o < oc; ++o)
+            for (int64_t r = 0; r < repeat; ++r) expanded[static_cast<size_t>(o * repeat + r)] = b[static_cast<size_t>(o)];
+        ac.bias = table->store->make_f32(core::TensorShape::from_dims({oc * repeat}), std::move(expanded)).tensor;
+    };
+    auto add_conv = [&](const modules::Conv1dWeights & w) {
+        const auto * t = w.weight.tensor;  // ne {K, IC, OC}
+        const int64_t k = t->ne[0], ic = t->ne[1], oc = t->ne[2];
+        if (!modules::conv1d_direct::amx_supported(ic, oc) || ic < 32) return;
+        const auto values = codec_tensor_f32(t);
+        const auto packed = use_fp16 ? modules::conv1d_direct::pack_weight_fp16(values.data(), oc, ic, k)
+                                     : modules::conv1d_direct::pack_weight_amx(values.data(), oc, ic, k);
+        CodecAmxConv ac;
+        ac.in_channels = ic;
+        ac.out_channels = oc;
+        ac.taps = k;
+        ac.fp16 = use_fp16;
+        ac.weight = table->store->make_tensor(core::TensorShape::from_dims({static_cast<int64_t>(packed.size())}),
+                                              use_fp16 ? GGML_TYPE_F16 : GGML_TYPE_BF16, packed.data(),
+                                              packed.size() * sizeof(uint16_t)).tensor;
+        add_bias(ac, w.bias, oc, 1);
+        table->convs.emplace(t, ac);
+        ++convs;
+    };
+    auto add_convt = [&](const modules::ConvTranspose1dWeights & w, int64_t s) {
+        const auto * t = w.weight.tensor;  // ne {K, OC, IC}
+        const int64_t k = t->ne[0], oc = t->ne[1], ic = t->ne[2];
+        if (k % s != 0 || !modules::conv1d_direct::amx_supported(ic, oc * s) || ic < 32) return;
+        const int64_t taps = k / s, ocp = oc * s;
+        const auto values = codec_tensor_f32(t);  // [IC][OC][K]
+        std::vector<float> conv(static_cast<size_t>(ocp * ic * taps), 0.0F);  // [OC * s][IC][taps]
+        for (int64_t i = 0; i < ic; ++i)
+            for (int64_t o = 0; o < oc; ++o)
+                for (int64_t r = 0; r < s; ++r)
+                    for (int64_t j = 0; j < taps; ++j)
+                        conv[static_cast<size_t>(((o * s + r) * ic + i) * taps + j)] =
+                            values[static_cast<size_t>((i * oc + o) * k + (taps - 1 - j) * s + r)];
+        const auto packed = use_fp16 ? modules::conv1d_direct::pack_weight_fp16(conv.data(), ocp, ic, taps)
+                                     : modules::conv1d_direct::pack_weight_amx(conv.data(), ocp, ic, taps);
+        CodecAmxConv ac;
+        ac.fp16 = use_fp16;
+        ac.in_channels = ic;
+        ac.out_channels = ocp;
+        ac.taps = taps;
+        ac.stride = s;
+        ac.transposed = true;
+        ac.weight = table->store->make_tensor(core::TensorShape::from_dims({static_cast<int64_t>(packed.size())}),
+                                              use_fp16 ? GGML_TYPE_F16 : GGML_TYPE_BF16, packed.data(),
+                                              packed.size() * sizeof(uint16_t)).tensor;
+        add_bias(ac, w.bias, oc, s);
+        table->convs.emplace(t, ac);
+        ++transposed;
+    };
+    auto add_snake = [&](const modules::Snake1dWeights & sn) {
+        if (!sn.inverse_alpha) table->snake_alpha.emplace(sn.alpha.tensor, codec_tensor_f32(sn.alpha.tensor));
+    };
+    for (const auto & stage : weights.upsample) add_convt(stage.first, 2);
+    add_conv(weights.decoder_first);
+    const int64_t strides[] = {8, 8, 4, 2};
+    for (size_t i = 0; i < weights.decoder_blocks.size(); ++i) {
+        const auto & block = weights.decoder_blocks[i];
+        add_convt(block.conv, strides[i]);
+        add_snake(block.snake);
+        for (const auto * unit : {&block.residual1, &block.residual3, &block.residual9}) {
+            add_conv(unit->conv1);
+            add_conv(unit->conv2);
+            add_snake(unit->snake1);
+            add_snake(unit->snake2);
+        }
+    }
+    // The last conv (96 -> 1) does not fit AMX (OC % 16): with AVX512-FP16 it runs on the FP16 tiles, else im2col + GEMM.
+    if (modules::conv1d_direct::fp16_available()) {
+        const auto * t = weights.decoder_final.weight.tensor;
+        const int64_t k = t->ne[0], ic = t->ne[1], oc = t->ne[2];
+        const auto values = codec_tensor_f32(t);
+        const auto packed = modules::conv1d_direct::pack_weight_fp16(values.data(), oc, ic, k);
+        CodecAmxConv ac;
+        ac.in_channels = ic;
+        ac.out_channels = oc;
+        ac.taps = k;
+        ac.fp16 = true;
+        ac.weight = table->store->make_tensor(core::TensorShape::from_dims({static_cast<int64_t>(packed.size())}),
+                                              GGML_TYPE_F16, packed.data(), packed.size() * sizeof(uint16_t)).tensor;
+        add_bias(ac, weights.decoder_final.bias, oc, 1);
+        table->convs.emplace(t, ac);
+        add_snake(weights.decoder_final_snake);
+        ++convs;
+    }
+    table->store->upload();
+    codec_amx_note("[amx] fish_dac: " + std::to_string(convs) + " decoder convolutions + " + std::to_string(transposed) +
+                   " transposed (polyphase) on " + (use_fp16 ? "AVX512-FP16" : "AMX-BF16") + ", " +
+                   std::to_string(table->snake_alpha.size()) + " Snakes in the conv gather");
+    weights.amx = std::move(table);
+}
+
 std::shared_ptr<FishCodecWeights> load_weights(
     const assets::TensorSource & source,
     const FishDacCodecConfig & config,
@@ -1266,6 +1569,7 @@ std::shared_ptr<FishCodecWeights> load_weights(
         conv_storage_type);
 
     store.upload();
+    build_codec_amx(*weights, backend, backend_type);
     return weights;
 }
 
@@ -1297,6 +1601,7 @@ struct DecodeGraph {
             ggml_set_input(ids.tensor);
             code_inputs_.push_back(ids);
         }
+        CodecAmxBuildGuard amx_guard(weights_->amx.get(), &amx_params_);
         auto latent = build_decode_quantizer(ctx, constants_, code_inputs_, config_, *weights_, stream_.get());
         auto waveform = build_decoder(ctx, latent, *weights_, stream_.get());
         output_ = waveform.tensor;
@@ -1390,6 +1695,7 @@ private:
     std::unique_ptr<std::remove_pointer_t<ggml_gallocr_t>, GgmlGallocrDeleter> gallocr_;
     core::ConstantTensorCache constants_;
     std::unique_ptr<CodecStreamingState> stream_;
+    std::deque<modules::conv1d_direct::Params> amx_params_;  // read by the conv1d_direct ops when the graph runs
 };
 
 struct LatentDecodeGraph {
