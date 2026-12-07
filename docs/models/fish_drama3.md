@@ -276,8 +276,9 @@ are rejected without staging, preserving alias equivalence.
 | `fish_drama3.device_sampling` | `bool` | `false` | Enable tower decode and codebook sampling in one cached backend graph. Disabled by default; enabled by cuda_perf unless explicitly overridden. Uses F32 probabilities; sampled outputs may differ from the host sampler. |
 | `fish_drama3.reuse_prefill` | `bool` | `false` | Reuse the most recent complete tokenized prompt and its prefill state in an offline session with resident experts. |
 | `fish_drama3.reuse_reference_prefill` | `bool` | `false` | Prefill the reference prefix separately and reuse its state in an offline session with resident experts. Changes sampled output relative to monolithic prefill. |
+| `fish_drama3.reuse_history_prefill` | `bool` | `true` | Keep prefill state at the end of the references and of the history that later chunks repeat, and resume later chunks and requests from it in an offline session with resident experts. Changes sampled output relative to monolithic prefill when a prompt has a voice reference, previous takes or an earlier chunk. Keeps up to three snapshots in host memory. Set `false` for monolithic prefill. |
 | `fish_drama3.reference_cache_dir` | `string` | Empty | Optional cache root for encoded reference and history audio. An empty path disables persistence. |
-| `fish_drama3.prefill_cache_dir` | `string` | Empty | Optional cache root for reference-prefix snapshots. Requires reuse_reference_prefill. An empty path disables persistence. |
+| `fish_drama3.prefill_cache_dir` | `string` | Empty | Optional cache root for reference-prefix snapshots. Requires reuse_reference_prefill or reuse_history_prefill. An empty path disables persistence. |
 | `fish_drama3.reference_cache_slots` | `int` | `8` | Encoded reference voices kept in host memory (0 to 64), least recently used evicted first. A hit needs the exact same waveform. Zero disables the in-memory cache. Each slot keeps its waveform (up to 5.3 MB). |
 | `fish_drama3.profile_first_audio` | `bool` | `false` | Emit first-audio stage timings to stderr for performance diagnosis. Disabled by default. |
 | `fish_drama3.context_length` | `int` | `2048` | Cache capacity for prompt plus generated frames; includes references and history. Declared range: minimum 1. |
@@ -531,7 +532,8 @@ within available memory. Compare several seeds when checking repetition.
 
 ## Prompt caching
 
-The four options are opt-in. For another take with a different seed, set
+`fish_drama3.reuse_history_prefill` is on by default; the other options are
+opt-in. For another take with a different seed, set
 `fish_drama3.reuse_prefill=true`. The session keeps one snapshot before the first
 sample. A hit compares all prompt rows, including codebook values from the
 reference and history. Changing the seed alone still hits and preserves the
@@ -542,8 +544,27 @@ lines or histories. The backbone and tower process the reference separately on
 the first request and resume from the saved state on later requests. The split
 changes arithmetic and can change sampled PCM even on the first request. With
 both options enabled, an identical full prompt uses its full snapshot. These
-two options apply to offline sessions with resident experts. Prefix reuse
-requires a voice reference.
+two options apply to offline sessions with resident experts. Reference prefix
+reuse requires a voice reference.
+
+`fish_drama3.reuse_history_prefill` (default `true`) extends prefix reuse to the
+history of long-form text. From the second chunk on, a chunk's prompt repeats
+the references, explicit `previous_takes` and the first generated take; only
+the latest take and the new text change. The session saves the prefill state
+at the end of the references and at the end of the repeated history, keeps up
+to three such snapshots, and resumes each prompt from the longest saved state
+that starts it. The first generated take stays in the prompt until the context
+runs out, so every later chunk skips it; a new request with the same voice
+skips the reference. A prompt with neither a reference nor history is
+prefilled in one piece, exactly as before. Like reference reuse, the cuts
+change arithmetic and therefore the sampled take whenever a prompt has a voice
+reference, `previous_takes` or an earlier chunk; repeated runs with the same
+seed stay identical. It applies to offline sessions with resident experts
+and takes precedence over `reuse_reference_prefill`, whose reference snapshot
+it includes. Each snapshot holds the same state as a reference snapshot (about
+155 MiB at context 2,048, more at larger contexts). Set
+`--session-option fish_drama3.reuse_history_prefill=false` for monolithic
+prefill.
 
 Set `fish_drama3.reference_cache_dir` to persist VQ codes for reference WAVs and
 `previous_takes` audio across restarts. Exact decoded waveform bytes, sample
@@ -554,9 +575,11 @@ in the public LibriSpeech probe.
 Clips exceeding the RAM cache's sample limit or 4,096 codec frames are skipped.
 
 With prefix reuse enabled, set `fish_drama3.prefill_cache_dir` to persist up to
-four reference snapshots within a 1 GiB disk budget. Each snapshot contains backbone KV,
+four reference snapshots within a 1 GiB disk budget. History snapshots stay in
+memory only. Each snapshot contains backbone KV,
 recurrent state and convolution tails, tower KV, and the last backbone row.
-RAM holds one snapshot per enabled prefill reuse mode. Snapshot size depends on
+RAM holds one snapshot for `reuse_prefill`, one for `reuse_reference_prefill`
+and up to three for `reuse_history_prefill`. Snapshot size depends on
 the context, cache precision and model. A snapshot for the 40-layer model with
 context 2,048 and F16 backbone KV uses about 155 MiB, so four such entries use
 about 620 MiB. Larger entries can reach the byte limit first. Packing and

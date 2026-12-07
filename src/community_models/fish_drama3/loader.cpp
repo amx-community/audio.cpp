@@ -18,7 +18,7 @@ std::shared_ptr<runtime::IVoiceModelLoader> make_fish_drama3_loader() {
                                  "fish_drama3.codec_batch_frames", "fish_drama3.codec_async_decode", "fish_drama3.codec_window_frames", "fish_drama3.codec_overlap",
                                  "fish_drama3.fused_moe", "fish_drama3.kv_cache_type", "fish_drama3.kv_cache_alignment",
                                  "fish_drama3.perf_mode", "fish_drama3.reference_cache_slots", "fish_drama3.reuse_prefill",
-                                 "fish_drama3.reuse_reference_prefill", "fish_drama3.reference_cache_dir", "fish_drama3.prefill_cache_dir"}) {
+                                 "fish_drama3.reuse_reference_prefill", "fish_drama3.reuse_history_prefill", "fish_drama3.reference_cache_dir", "fish_drama3.prefill_cache_dir"}) {
             if (!contract->session_option_keys.count(key)) validation_options.options.erase(key);
         }
         runtime::validate_spec_backed_session_options(validation_options, *contract, "fish_drama3", "Drama 3");

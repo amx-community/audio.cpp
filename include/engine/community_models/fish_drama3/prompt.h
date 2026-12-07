@@ -16,10 +16,14 @@ void validate_drama3_text(const std::string & text, const char * location);
 void validate_drama3_codes(const codecs::FishDacCodes & codes, int64_t codebook_size);
 // Explicit references/history are required. Automatic history keeps the first and
 // latest turns, dropping the latest then the first only when max_rows requires it.
+// reference_end receives the end of the system turn with the references. stable_end
+// receives the end of the rows that later chunks of the same request repeat: the
+// system turn, explicit history and the first generated take while it is kept.
 std::vector<Drama3Frame> build_drama3_prompt(const Drama3Assets & assets,
     const Drama3TextTokenizer & tokenizer, const std::string & text,
     const std::vector<Drama3Take> & references, const std::vector<Drama3Take> & history,
     const std::vector<Drama3Take> & generated_history = {},
-    size_t max_rows = std::numeric_limits<size_t>::max(), size_t * reference_end = nullptr);
+    size_t max_rows = std::numeric_limits<size_t>::max(), size_t * reference_end = nullptr,
+    size_t * stable_end = nullptr);
 
 }  // namespace engine::models::fish_drama3

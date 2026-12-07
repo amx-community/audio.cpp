@@ -225,6 +225,13 @@
         "default": false
       },
       {
+        "name": "reuse_history_prefill",
+        "type": "bool",
+        "description": "Keep prefill state at the end of the references and of the history that later chunks repeat, and resume later chunks and requests from it in an offline session with resident experts. Changes sampled output relative to monolithic prefill when a prompt has a voice reference, previous takes or an earlier chunk. Keeps up to three snapshots in host memory.",
+        "required": false,
+        "default": true
+      },
+      {
         "name": "reference_cache_dir",
         "type": "string",
         "description": "Optional cache root for encoded reference and history audio. An empty path disables persistence.",
@@ -234,7 +241,7 @@
       {
         "name": "prefill_cache_dir",
         "type": "string",
-        "description": "Optional cache root for reference-prefix snapshots. Requires reuse_reference_prefill. An empty path disables persistence.",
+        "description": "Optional cache root for reference-prefix snapshots. Requires reuse_reference_prefill or reuse_history_prefill. An empty path disables persistence.",
         "required": false,
         "default": ""
       },

@@ -48,6 +48,11 @@ private:
     void restore_prefill(const PromptPrefill & snapshot);
     std::vector<float> prefill_reference_prompt(const std::vector<Drama3Frame> & prompt, size_t reference_end,
         double & embedding_ms, double & backbone_ms, double & tower_ms);
+    std::optional<PromptPrefill> read_reference_prefill(const std::vector<Drama3Frame> & prompt, size_t reference_end,
+        std::string & disk_key);
+    void write_reference_prefill(const std::string & disk_key, const PromptPrefill & snapshot);
+    std::vector<float> prefill_history_prompt(const std::vector<Drama3Frame> & prompt, std::vector<size_t> cuts,
+        size_t reference_end, double & embedding_ms, double & backbone_ms, double & tower_ms);
 
     std::shared_ptr<const Drama3Assets> assets_;
     Drama3TextTokenizer tokenizer_;
@@ -56,6 +61,8 @@ private:
     bool disk_experts_ = false;
     bool reuse_prefill_ = false;
     bool reuse_reference_prefill_ = false;
+    bool reuse_history_prefill_ = true;
+    std::vector<PromptPrefill> prefix_prefills_;  // most recently used first
     std::optional<PromptPrefill> prompt_prefill_;
     std::optional<PromptPrefill> reference_prefill_;
     std::optional<io::DiskCache> prefill_disk_cache_;

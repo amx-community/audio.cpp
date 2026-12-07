@@ -78,7 +78,8 @@ void validate_drama3_codes(const codecs::FishDacCodes & codes, int64_t size) {
 std::vector<Drama3Frame> build_drama3_prompt(const Drama3Assets & assets,
     const Drama3TextTokenizer & tokenizer, const std::string & text,
     const std::vector<Drama3Take> & references, const std::vector<Drama3Take> & history,
-    const std::vector<Drama3Take> & generated_history, size_t max_rows, size_t * reference_end) {
+    const std::vector<Drama3Take> & generated_history, size_t max_rows, size_t * reference_end,
+    size_t * stable_end) {
     std::vector<Drama3Frame> frames;
     const auto append_text = [&](const std::string & segment) {
         for (const auto token : tokenizer.encode(segment)) {
@@ -137,6 +138,8 @@ std::vector<Drama3Frame> build_drama3_prompt(const Drama3Assets & assets,
     if (frames.size() > max_rows) {
         throw runtime::CapacityError("Drama 3 required prompt leaves no room to generate within fish_drama3.context_length");
     }
+    // The latest take changes with every chunk; the first one stays until it no longer fits.
+    if (stable_end) *stable_end = retained > 0 ? latest_begin : first_begin;
     debug::trace_log_scalar("drama3.history.generated_turns", retained);
     return frames;
 }

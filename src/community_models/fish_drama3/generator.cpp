@@ -142,6 +142,9 @@ Drama3Generator::Drama3Generator(std::shared_ptr<const Drama3Assets> assets,
     if (const auto value = runtime::find_option(options.options, {"fish_drama3.reuse_reference_prefill"})) {
         reuse_reference_prefill_ = runtime::parse_bool_option(*value, "fish_drama3.reuse_reference_prefill");
     }
+    if (const auto value = runtime::find_option(options.options, {"fish_drama3.reuse_history_prefill"})) {
+        reuse_history_prefill_ = runtime::parse_bool_option(*value, "fish_drama3.reuse_history_prefill");
+    }
     auto backbone_config = assets_->backbone;
     backbone_config.decode_cache_steps = cache_steps_;
     const auto perf_mode = runtime::find_option(options.options, {"fish_drama3.perf_mode"}).value_or("off");
@@ -185,6 +188,8 @@ Drama3Generator::Drama3Generator(std::shared_ptr<const Drama3Assets> assets,
     disk_experts_ = backbone_config.moe.residency == moe::Residency::Staged;
     reuse_prefill_ = reuse_prefill_ && !streaming && !disk_experts_;
     reuse_reference_prefill_ = reuse_reference_prefill_ && !streaming && !disk_experts_;
+    reuse_history_prefill_ = reuse_history_prefill_ && !streaming && !disk_experts_;
+    debug::trace_log_scalar("fish_drama3.reuse_history_prefill", reuse_history_prefill_);
     decoder_ = backbone_->create_decode_session(cache_steps_);
     const auto tower_prefill_cache_mb = runtime::parse_i64_option(options.options, {"fish_drama3.tower_prefill_cache_mb"}).value_or(256);
     if (tower_prefill_cache_mb < 0 || tower_prefill_cache_mb > 4096) throw std::runtime_error("Drama 3 tower_prefill_cache_mb must be between 0 and 4096");
@@ -215,7 +220,7 @@ Drama3Generator::Drama3Generator(std::shared_ptr<const Drama3Assets> assets,
         codec_backend.threads, codec_options.graph_arena_bytes, codec_encoder_f32_accumulation, codec_encoder_chunk_samples);
     const auto reference_dir = runtime::find_option(options.options, {"fish_drama3.reference_cache_dir"}).value_or("");
     const auto prefill_dir = runtime::find_option(options.options, {"fish_drama3.prefill_cache_dir"}).value_or("");
-    const bool persist_prefill = reuse_reference_prefill_ && !prefill_dir.empty();
+    const bool persist_prefill = (reuse_reference_prefill_ || reuse_history_prefill_) && !prefill_dir.empty();
     if (!reference_dir.empty() || persist_prefill) {
         try {
             const auto build_id = io::module_build_id();
@@ -241,7 +246,7 @@ Drama3Generator::Drama3Generator(std::shared_ptr<const Drama3Assets> assets,
                     const std::map<std::string, std::string> sorted_options(options.options.begin(), options.options.end());
                     for (const auto & [key, value] : sorted_options) {
                         if (key == "fish_drama3.reference_cache_dir" || key == "fish_drama3.prefill_cache_dir" ||
-                            key == "fish_drama3.reuse_prefill") continue;
+                            key == "fish_drama3.reuse_prefill" || key == "fish_drama3.reuse_history_prefill") continue;
                         io::cache_key_field(identity, key);
                         io::cache_key_field(identity, value);
                     }
@@ -283,39 +288,60 @@ void Drama3Generator::restore_prefill(const PromptPrefill & snapshot) {
     tower_->restore_prefill(snapshot.tower);
 }
 
+std::optional<Drama3Generator::PromptPrefill> Drama3Generator::read_reference_prefill(
+    const std::vector<Drama3Frame> & prompt, size_t reference_end, std::string & disk_key) {
+    disk_key.clear();
+    if (!prefill_disk_cache_) return std::nullopt;
+    std::optional<PromptPrefill> result;
+    const auto started = std::chrono::steady_clock::now();
+    io::Sha256 key;
+    io::cache_key_field(key, prefill_identity_);
+    io::cache_key_field(key, io::cache_bytes(prompt.data(), reference_end));
+    disk_key = "fish_drama3/prefill/v1/" + key.hex();
+    try {
+        if (const auto payload = prefill_disk_cache_->get(disk_key)) {
+            const auto unpack_started = std::chrono::steady_clock::now();
+            auto state = unpack_prefill(*payload, decoder_->prefill_snapshot_bytes(),
+                tower_->prefill_snapshot_bytes(), static_cast<size_t>(assets_->backbone.hidden_size));
+            if (state) {
+                result = PromptPrefill{{prompt.begin(), prompt.begin() + reference_end},
+                    std::move(state->backbone), std::move(state->tower), std::move(state->hidden)};
+                debug::timing_log_scalar("drama3.reference_prefill_disk_unpack_ms", debug::elapsed_ms(unpack_started));
+            }
+        }
+    } catch (const std::exception & error) {
+        if (!std::exchange(prefill_disk_read_warned_, true))
+            debug::log_message(debug::LogLevel::Warning, "fish_drama3.prefill_cache",
+                "Cache read failed, recomputing the reference prefix: " + std::string(error.what()));
+    }
+    debug::trace_log_scalar("drama3.reference_prefill_disk", std::string_view(result ? "hit" : "miss"));
+    debug::timing_log_scalar("drama3.reference_prefill_disk_read_ms", debug::elapsed_ms(started));
+    return result;
+}
+
+void Drama3Generator::write_reference_prefill(const std::string & disk_key, const PromptPrefill & snapshot) {
+    if (disk_key.empty() || !prefill_disk_cache_) return;
+    const auto started = std::chrono::steady_clock::now();
+    try {
+        if (snapshot.backbone.size() + snapshot.tower.size() + snapshot.hidden.size() * sizeof(float) >
+            kDiskPrefillBytes) throw std::invalid_argument("disk cache entry exceeds byte limit");
+        const auto payload = pack_prefill(snapshot.backbone, snapshot.tower, snapshot.hidden);
+        debug::timing_log_scalar("drama3.reference_prefill_disk_pack_ms", debug::elapsed_ms(started));
+        prefill_disk_cache_->put(disk_key, payload);
+    } catch (const std::exception & error) {
+        if (!std::exchange(prefill_disk_write_warned_, true))
+            debug::log_message(debug::LogLevel::Warning, "fish_drama3.prefill_cache",
+                "Cache write failed, using the computed reference prefix: " + std::string(error.what()));
+    }
+    debug::timing_log_scalar("drama3.reference_prefill_disk_write_ms", debug::elapsed_ms(started));
+}
+
 std::vector<float> Drama3Generator::prefill_reference_prompt(const std::vector<Drama3Frame> & prompt,
     size_t reference_end, double & embedding_ms, double & backbone_ms, double & tower_ms) {
     const bool memory_hit = reference_prefill_ && reference_prefill_->prompt.size() == reference_end &&
         std::equal(reference_prefill_->prompt.begin(), reference_prefill_->prompt.end(), prompt.begin());
     std::string disk_key;
-    if (!memory_hit) {
-        reference_prefill_.reset();
-        if (prefill_disk_cache_) {
-            const auto started = std::chrono::steady_clock::now();
-            io::Sha256 key;
-            io::cache_key_field(key, prefill_identity_);
-            io::cache_key_field(key, io::cache_bytes(prompt.data(), reference_end));
-            disk_key = "fish_drama3/prefill/v1/" + key.hex();
-            try {
-                if (const auto payload = prefill_disk_cache_->get(disk_key)) {
-                    const auto unpack_started = std::chrono::steady_clock::now();
-                    auto state = unpack_prefill(*payload, decoder_->prefill_snapshot_bytes(),
-                        tower_->prefill_snapshot_bytes(), static_cast<size_t>(assets_->backbone.hidden_size));
-                    if (state) {
-                        reference_prefill_ = PromptPrefill{{prompt.begin(), prompt.begin() + reference_end},
-                            std::move(state->backbone), std::move(state->tower), std::move(state->hidden)};
-                        debug::timing_log_scalar("drama3.reference_prefill_disk_unpack_ms", debug::elapsed_ms(unpack_started));
-                    }
-                }
-            } catch (const std::exception & error) {
-                if (!std::exchange(prefill_disk_read_warned_, true))
-                    debug::log_message(debug::LogLevel::Warning, "fish_drama3.prefill_cache",
-                        "Cache read failed, recomputing the reference prefix: " + std::string(error.what()));
-            }
-            debug::trace_log_scalar("drama3.reference_prefill_disk", std::string_view(reference_prefill_ ? "hit" : "miss"));
-            debug::timing_log_scalar("drama3.reference_prefill_disk_read_ms", debug::elapsed_ms(started));
-        }
-    }
+    if (!memory_hit) reference_prefill_ = read_reference_prefill(prompt, reference_end, disk_key);
     const auto run_backbone = [&](const std::vector<Drama3Frame> & rows, size_t offset) {
         auto started = std::chrono::steady_clock::now();
         auto embeddings = embed_prompt(rows);
@@ -342,22 +368,7 @@ std::vector<float> Drama3Generator::prefill_reference_prompt(const std::vector<D
         tower_->prefill(hidden, prefix);
         tower_ms += debug::elapsed_ms(started);
         reference_prefill_ = capture_prefill(prefix, last_hidden(hidden, assets_->backbone.hidden_size));
-        if (!disk_key.empty()) {
-            const auto & snapshot = *reference_prefill_;
-            started = std::chrono::steady_clock::now();
-            try {
-                if (snapshot.backbone.size() + snapshot.tower.size() + snapshot.hidden.size() * sizeof(float) >
-                    kDiskPrefillBytes) throw std::invalid_argument("disk cache entry exceeds byte limit");
-                const auto payload = pack_prefill(snapshot.backbone, snapshot.tower, snapshot.hidden);
-                debug::timing_log_scalar("drama3.reference_prefill_disk_pack_ms", debug::elapsed_ms(started));
-                prefill_disk_cache_->put(disk_key, payload);
-            } catch (const std::exception & error) {
-                if (!std::exchange(prefill_disk_write_warned_, true))
-                    debug::log_message(debug::LogLevel::Warning, "fish_drama3.prefill_cache",
-                        "Cache write failed, using the computed reference prefix: " + std::string(error.what()));
-            }
-            debug::timing_log_scalar("drama3.reference_prefill_disk_write_ms", debug::elapsed_ms(started));
-        }
+        write_reference_prefill(disk_key, *reference_prefill_);
     }
     debug::trace_log_scalar("drama3.prefill_reused_rows", hit ? reference_end : size_t{0});
     const auto hidden = run_backbone({prompt.begin() + reference_end, prompt.end()}, reference_end);
@@ -368,6 +379,88 @@ std::vector<float> Drama3Generator::prefill_reference_prompt(const std::vector<D
     tower_->prefill(tower_hidden, {prompt.begin() + reference_end - 1, prompt.end()}, static_cast<int64_t>(reference_end - 1));
     tower_ms += debug::elapsed_ms(started);
     return last_hidden(hidden, assets_->backbone.hidden_size);
+}
+
+std::vector<float> Drama3Generator::prefill_history_prompt(const std::vector<Drama3Frame> & prompt,
+    std::vector<size_t> cuts, size_t reference_end, double & embedding_ms, double & backbone_ms, double & tower_ms) {
+    // A few snapshots cover the reference prefix and the first take of the current request.
+    constexpr size_t kPrefixPrefills = 3;
+    const auto remember = [&](PromptPrefill snapshot) {
+        prefix_prefills_.erase(std::remove_if(prefix_prefills_.begin(), prefix_prefills_.end(),
+            [&](const PromptPrefill & entry) { return entry.prompt == snapshot.prompt; }), prefix_prefills_.end());
+        prefix_prefills_.insert(prefix_prefills_.begin(), std::move(snapshot));
+        if (prefix_prefills_.size() > kPrefixPrefills) prefix_prefills_.pop_back();
+    };
+    // Resume from the longest saved state that starts this prompt. It must be strictly
+    // shorter than the prompt, because the last row still has to produce the hidden state.
+    const auto find_best = [&]() {
+        auto best = prefix_prefills_.end();
+        for (auto it = prefix_prefills_.begin(); it != prefix_prefills_.end(); ++it) {
+            if (it->prompt.size() < prompt.size() &&
+                (best == prefix_prefills_.end() || it->prompt.size() > best->prompt.size()) &&
+                std::equal(it->prompt.begin(), it->prompt.end(), prompt.begin())) best = it;
+        }
+        return best;
+    };
+    auto best = find_best();
+    const bool reference_cut = std::find(cuts.begin(), cuts.end(), reference_end) != cuts.end();
+    std::string disk_key;
+    if (best == prefix_prefills_.end() && reference_cut) {
+        if (auto stored = read_reference_prefill(prompt, reference_end, disk_key)) {
+            remember(std::move(*stored));
+            disk_key.clear();
+            best = prefix_prefills_.begin();
+        }
+    }
+    size_t offset = 0;
+    std::vector<float> previous;
+    auto started = std::chrono::steady_clock::now();
+    if (best != prefix_prefills_.end()) {
+        std::rotate(prefix_prefills_.begin(), best, best + 1);
+        const auto & snapshot = prefix_prefills_.front();
+        decoder_->restore_prefill(snapshot.backbone, static_cast<int64_t>(snapshot.prompt.size()));
+        backbone_ms += debug::elapsed_ms(started);
+        started = std::chrono::steady_clock::now();
+        tower_->restore_prefill(snapshot.tower);
+        tower_ms += debug::elapsed_ms(started);
+        offset = snapshot.prompt.size();
+        previous = snapshot.hidden;
+    } else {
+        decoder_->reset();
+        tower_->reset();
+    }
+    debug::trace_log_scalar("drama3.prefill_reused_rows", offset);
+    cuts.push_back(prompt.size());
+    std::sort(cuts.begin(), cuts.end());
+    for (const auto cut : cuts) {
+        if (cut <= offset || cut > prompt.size() || (offset == 0 && cut < 2)) continue;
+        const std::vector<Drama3Frame> rows(prompt.begin() + offset, prompt.begin() + cut);
+        started = std::chrono::steady_clock::now();
+        auto embeddings = embed_prompt(rows);
+        embedding_ms += debug::elapsed_ms(started);
+        started = std::chrono::steady_clock::now();
+        auto hidden = decoder_->prefill_embeddings(embeddings, static_cast<int64_t>(rows.size()), static_cast<int64_t>(offset)).hidden;
+        backbone_ms += debug::elapsed_ms(started);
+        started = std::chrono::steady_clock::now();
+        if (offset == 0) {
+            tower_->prefill(hidden, rows);
+        } else {
+            // Tower row N is conditioned on row N+1. Resume one row before the backbone.
+            auto tower_hidden = previous;
+            tower_hidden.insert(tower_hidden.end(), hidden.begin(), hidden.end());
+            tower_->prefill(tower_hidden, {prompt.begin() + offset - 1, prompt.begin() + cut}, static_cast<int64_t>(offset - 1));
+        }
+        tower_ms += debug::elapsed_ms(started);
+        previous = last_hidden(hidden, assets_->backbone.hidden_size);
+        offset = cut;
+        if (cut == prompt.size()) break;
+        started = std::chrono::steady_clock::now();
+        auto snapshot = capture_prefill({prompt.begin(), prompt.begin() + cut}, previous);
+        if (cut == reference_end) write_reference_prefill(disk_key, snapshot);
+        remember(std::move(snapshot));
+        debug::timing_log_scalar("drama3.prefix_capture_ms", debug::elapsed_ms(started));
+    }
+    return previous;
 }
 
 codecs::FishDacCodes Drama3Generator::encode_reference(const runtime::AudioBuffer & audio) {
@@ -425,8 +518,17 @@ Drama3Generation Drama3Generator::generate(const std::string & text, const std::
         profile_marked = now;
     };
     size_t reference_end = 0;
+    size_t stable_end = 0;
     const auto prompt = build_drama3_prompt(*assets_, tokenizer_, text, references, history,
-        generated_history, static_cast<size_t>(cache_steps_ - 1), reuse_reference_prefill_ ? &reference_end : nullptr);
+        generated_history, static_cast<size_t>(cache_steps_ - 1), &reference_end, &stable_end);
+    // Cut the prefill only where a later prompt can resume: after the references and after
+    // the rows that the next chunks repeat. A cut changes the arithmetic, so a prompt with
+    // neither is prefilled in one piece.
+    std::vector<size_t> history_cuts;
+    if (reuse_history_prefill_ && !streaming) {
+        if (!references.empty()) history_cuts.push_back(reference_end);
+        if (stable_end > reference_end) history_cuts.push_back(stable_end);
+    }
     const auto max_frames = std::min(sampling.max_frames, cache_steps_ - static_cast<int64_t>(prompt.size()));
     debug::trace_log_scalar("drama3.prompt_rows", prompt.size());
     debug::trace_log_scalar("drama3.generation_budget", max_frames);
@@ -453,6 +555,11 @@ Drama3Generation Drama3Generator::generate(const std::string & text, const std::
         debug::trace_log_scalar("drama3.prefill_reused_rows", prompt.size());
         mark_phase("restore_prefill_ms");
         component_ms[0] += debug::elapsed_ms(component_started);
+    } else if (!history_cuts.empty()) {
+        component_ms[0] += debug::elapsed_ms(component_started);
+        hidden = prefill_history_prompt(prompt, std::move(history_cuts), reference_end,
+            component_ms[1], component_ms[2], component_ms[3]);
+        mark_phase("prefix_prefill_ms");
     } else if (reuse_reference_prefill_ && !streaming && !references.empty()) {
         component_ms[0] += debug::elapsed_ms(component_started);
         hidden = prefill_reference_prompt(prompt, reference_end, component_ms[1], component_ms[2], component_ms[3]);
