@@ -44,10 +44,14 @@ struct ggml_cpu_optimized {
 bool ggml_cpu_optimized_available() { return ggml_optimized_v1::available(); }
 // AMX-INT8 is used where the CPU and kernel allow it, unless isa=avx512 or isa=avx2 is given or GGML_OPTIMIZED_AMX=0
 // is set (a switch for comparisons, since applications may not pass backend parameters); isa=amx requires it.
+// AUDIOCPP_AMX=0, the switch for every AMX path of this fork, turns it off as well.
 static bool amx_switched_off() {
-    const char * value = getenv("GGML_OPTIMIZED_AMX");
-    return value && (!value[0] || !strcmp(value, "0") || !strcmp(value, "off") || !strcmp(value, "false") ||
-                     !strcmp(value, "no") || !strcmp(value, "none"));
+    for (const char * name : {"GGML_OPTIMIZED_AMX", "AUDIOCPP_AMX"}) {
+        const char * value = getenv(name);
+        if (value && (!value[0] || !strcmp(value, "0") || !strcmp(value, "off") || !strcmp(value, "false") ||
+                      !strcmp(value, "no") || !strcmp(value, "none"))) return true;
+    }
+    return false;
 }
 
 ggml_cpu_optimized * ggml_cpu_optimized_create(const char * params) {

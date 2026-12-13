@@ -74,7 +74,8 @@ Hadamard-hinted products retain their native implementation.
   kernel bit for bit. The tier is selected at initialization when the CPU and
   kernel allow it: `isa=amx` requires it, `isa=avx512` and `isa=avx2` turn it off,
   and so does the environment variable `GGML_OPTIMIZED_AMX=0` (for comparisons in
-  applications that pass no backend parameters). It uses the tile
+  applications that pass no backend parameters); in this fork `AUDIOCPP_AMX=0`
+  turns it off too. It uses the tile
   configuration of GGML's AMX matrix products, so both can run in one thread.
 - F16 products with reduction widths not divisible by 16 use depth-blocked half-precision panels
   and FP32 accumulation on AVX-512. Native SGEMM retains SIMD-aligned products.
