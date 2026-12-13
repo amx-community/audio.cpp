@@ -437,8 +437,15 @@ message(STATUS "Using ggml source: ${AUDIOCPP_GGML_SOURCE_DIR}")
 add_subdirectory("${AUDIOCPP_GGML_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/ggml")
 add_subdirectory(external/sentencepiece EXCLUDE_FROM_ALL)
 
+# clang-cl reads -Wall as MSVC's /Wall, which is clang's -Weverything (hundreds of thousands of -Wc++98-compat,
+# -Wpadded, ... warnings): give it /W4 instead.
+if (CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+    set(AUDIOCPP_WARNING_ALL /W4)
+else()
+    set(AUDIOCPP_WARNING_ALL -Wall)
+endif()
 add_compile_options(
-    $<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang>:-Wall>
+    $<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang>:${AUDIOCPP_WARNING_ALL}>
     $<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang>:-Wextra>
     $<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang>:-Wpedantic>
     $<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang>:-pedantic-errors>
