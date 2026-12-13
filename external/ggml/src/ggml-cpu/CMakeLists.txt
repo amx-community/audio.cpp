@@ -59,7 +59,27 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
     # Compile, but never execute, the ISA/compiler features used by optimized_v1.
     include(CheckCXXSourceCompiles)
     include(CMakePushCheckState)
+
+    # clang-cl does not link compiler-rt's builtins by itself, and __builtin_cpu_supports needs them (__cpu_model,
+    # __cpu_indicator_init): link them into the check and into everything that links ggml-cpu.
+    set(GGML_CPU_CLANG_CL_BUILTINS "")
+    if (MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        execute_process(
+            COMMAND "${CMAKE_CXX_COMPILER}" /clang:--rtlib=compiler-rt /clang:-print-libgcc-file-name
+            OUTPUT_VARIABLE GGML_CPU_CLANG_CL_BUILTINS OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+        file(TO_CMAKE_PATH "${GGML_CPU_CLANG_CL_BUILTINS}" GGML_CPU_CLANG_CL_BUILTINS)
+        if (EXISTS "${GGML_CPU_CLANG_CL_BUILTINS}")
+            message(STATUS "clang-cl: linking compiler-rt builtins ${GGML_CPU_CLANG_CL_BUILTINS}")
+            target_link_libraries(${GGML_CPU_NAME} PRIVATE "${GGML_CPU_CLANG_CL_BUILTINS}")
+        else()
+            set(GGML_CPU_CLANG_CL_BUILTINS "")
+        endif()
+    endif()
+
     cmake_push_check_state(RESET)
+    if (GGML_CPU_CLANG_CL_BUILTINS)
+        set(CMAKE_REQUIRED_LIBRARIES "${GGML_CPU_CLANG_CL_BUILTINS}")
+    endif()
     check_cxx_source_compiles("
 #if !(defined(__x86_64__) || defined(__i386__)) || !(defined(__GNUC__) || defined(__clang__))
 #error unsupported optimized_v1 compiler target
