@@ -319,6 +319,11 @@ private:
             return false;
         }
         if (sw == amx::Switch::Default) {
+            // With --backend-impl optimized_v1 its own AMX tier runs these Q8_0 products from the plain buffer (faster
+            // than this buffer on GigaAM and Whisper), so the default stores stay off there; a named list still applies.
+            if (backend_ != nullptr && std::string_view(ggml_backend_get_impl(backend_)) == "optimized_v1") {
+                return false;
+            }
             return amx::int8_available() && std::string_view(kAmxDefaultStores).find("," + name_ + ",") != std::string_view::npos;
         }
         const std::string list = std::string(",") + std::getenv("AUDIOCPP_AMX_STORES") + ",";
