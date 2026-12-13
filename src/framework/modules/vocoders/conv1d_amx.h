@@ -24,7 +24,7 @@
 #include <cstring>
 #include <vector>
 
-#if defined(__x86_64__) && defined(__linux__) && defined(__GNUC__)
+#if defined(__x86_64__) && ((defined(__linux__) && defined(__GNUC__)) || (defined(_WIN32) && defined(__clang__)))
 #include <immintrin.h>
 #define AUDIOCPP_CONV1D_AMX 1
 #endif

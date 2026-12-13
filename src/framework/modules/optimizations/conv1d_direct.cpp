@@ -11,10 +11,12 @@
 #include <stdexcept>
 #include <string>
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
+// GCC, Clang and clang-cl (which defines _MSC_VER too, but has the target attributes and __builtin_cpu_supports these
+// kernels use); not MSVC's cl. AMX on Linux and Windows (core/amx.h checks the tile state on both).
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && (!defined(_MSC_VER) || defined(__clang__))
 #include <immintrin.h>
 #define ENGINE_CONV1D_DIRECT_X86 1
-#if defined(__linux__)
+#if defined(__linux__) || defined(_WIN32)
 #define ENGINE_CONV1D_DIRECT_AMX 1
 #endif
 #endif
