@@ -8,10 +8,12 @@
 #include <cmath>
 #include <cstring>
 
-#if defined(GGML_CPU_OPTIMIZED_V1_SUPPORTED) && defined(GGML_CPU_OPTIMIZED_V1_AMX) && defined(__linux__)
+#if defined(GGML_CPU_OPTIMIZED_V1_SUPPORTED) && defined(GGML_CPU_OPTIMIZED_V1_AMX) && (defined(__linux__) || defined(_WIN32))
 #include <cpuid.h>
+#if defined(__linux__)
 #include <sys/syscall.h>
 #include <unistd.h>
+#endif
 #define OPTIMIZED_V1_AMX
 #endif
 
@@ -87,7 +89,8 @@ bool has_avx512() {
 }
 
 // AMX-INT8 tiles: CPUID leaf 7 AMX-TILE and AMX-INT8, the AVX-512 features of the VNNI Q8_0 kernel (its quantized
-// activations, scales and epilogue are reused), and the kernel's permission for the tile data state (Linux).
+// activations, scales and epilogue are reused), and the tile data state: granted by the kernel on request (Linux) or
+// enabled by the OS in XCR0 (Windows).
 bool has_amx() {
 #ifdef OPTIMIZED_V1_AMX
     static const bool usable = [] {
@@ -96,7 +99,16 @@ bool has_amx() {
         if (!__get_cpuid_count(7, 0, &a, &b, &c, &d) || !((d >> 24) & 1) || !((d >> 25) & 1)) return false;
         if (!__builtin_cpu_supports("avx512f") || !__builtin_cpu_supports("avx512bw") ||
             !__builtin_cpu_supports("avx512vnni") || !__builtin_cpu_supports("f16c")) return false;
+#if defined(_WIN32)
+        // Windows enables the tile state itself when the OS supports it: check XCR0 bits 17/18 (XTILECFG/XTILEDATA).
+        unsigned a1 = 0, b1 = 0, c1 = 0, d1 = 0;
+        if (!__get_cpuid(1, &a1, &b1, &c1, &d1) || !((c1 >> 27) & 1)) return false;  // OSXSAVE: xgetbv usable
+        unsigned lo = 0, hi = 0;
+        __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+        return (lo & 0x60000u) == 0x60000u;
+#else
         return syscall(SYS_arch_prctl, 0x1023 /* ARCH_REQ_XCOMP_PERM */, 18 /* XFEATURE_XTILEDATA */) == 0;
+#endif
     }();
     return usable;
 #else
