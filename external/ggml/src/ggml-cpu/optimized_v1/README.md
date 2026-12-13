@@ -67,7 +67,8 @@ Hadamard-hinted products retain their native implementation.
   changing quantization or introducing a precision conversion. Products with
   2–31 columns retain native execution because packing was not amortized.
 - On CPUs with AMX-INT8 (Linux x86-64 with the kernel's permission for the tile
-  data state), the same Q8_0 products with at least 32 columns use AMX tiles
+  data state, or Windows x86-64 with the tile state enabled by the OS in XCR0),
+  the same Q8_0 products with at least 32 columns use AMX tiles
   instead. Each execution packs the weights into 16-row tiles of one quantization
   block; TDPBSSD sums every 32-value block in integers, and the existing scale
   arithmetic and accumulation order follow. Results are identical to the VNNI

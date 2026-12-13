@@ -107,8 +107,8 @@ int main() {
         target_compile_definitions(${GGML_CPU_NAME} PRIVATE GGML_CPU_OPTIMIZED_V1_SUPPORTED)
     endif()
 
-    # Optional AMX-INT8 tier of optimized_v1 (Linux): compile, but never execute, the tile instructions it uses.
-    if (GGML_CPU_HAS_OPTIMIZED_V1 AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # Optional AMX-INT8 tier of optimized_v1 (Linux, Windows): compile, but never execute, the tile instructions it uses.
+    if (GGML_CPU_HAS_OPTIMIZED_V1 AND (CMAKE_SYSTEM_NAME STREQUAL "Linux" OR WIN32))
         cmake_push_check_state(RESET)
         check_cxx_source_compiles("
 #include <immintrin.h>
