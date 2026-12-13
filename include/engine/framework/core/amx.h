@@ -4,7 +4,8 @@
 //
 // A path runs on AMX only when all of these hold, decided at run time (one binary serves CPUs with and without AMX):
 //   - CPUID leaf 7 reports AMX-TILE plus AMX-INT8 (Q8_0 weights) or AMX-BF16 and AVX512-BF16 (BF16 tiles);
-//   - on Linux the kernel grants the tile state (arch_prctl(ARCH_REQ_XCOMP_PERM, XFEATURE_XTILEDATA));
+//   - on Linux the kernel grants the tile state (arch_prctl(ARCH_REQ_XCOMP_PERM, XFEATURE_XTILEDATA)); elsewhere the OS
+//     has enabled it in XCR0 (bits 17/18, XTILECFG/XTILEDATA), as Windows does by itself;
 //   - AUDIOCPP_AMX is not 0 (the switch for every AMX path) and the path's own variable is not 0.
 // Otherwise the stock path runs, silently. ggml-cpu/fa-amx.h repeats this check, since ggml cannot include this header.
 
@@ -65,12 +66,22 @@ inline const CpuFeatures & cpu() {
 }
 
 // Linux: ask the kernel for the AMX tile data state once per process (idempotent; ggml's AMX buffer asks too).
+// Other x86-64 systems (Windows) enable the tile state themselves when they support it: read XCR0.
 inline bool tile_permission() {
 #if defined(__x86_64__) && defined(__linux__)
     static const bool granted = syscall(SYS_arch_prctl, 0x1023 /* ARCH_REQ_XCOMP_PERM */, 18 /* XFEATURE_XTILEDATA */) == 0;
     return granted;
 #elif defined(AUDIOCPP_AMX_CPUID)
-    return true;  // other x86-64 systems enable the tile state themselves
+    static const bool enabled = [] {
+        unsigned a = 0, b = 0, c = 0, d = 0;
+        if (!__get_cpuid(1, &a, &b, &c, &d) || !((c >> 27) & 1)) {
+            return false;  // no OSXSAVE: xgetbv unusable
+        }
+        unsigned lo = 0, hi = 0;
+        __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+        return (lo & 0x60000u) == 0x60000u;
+    }();
+    return enabled;
 #else
     return false;
 #endif
