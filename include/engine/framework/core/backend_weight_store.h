@@ -307,8 +307,10 @@ private:
     // Which stores: AUDIOCPP_AMX_STORES=<store>[,<store>...] or "all" names them (as before); "0" or "none" turns the
     // buffer off; unset means the default stores below, where the CPU has AMX-INT8 (core/amx.h). AUDIOCPP_AMX=0 turns
     // it off as well. The defaults are the weights measured to gain: the encoders and decoders of GigaAM and Whisper,
-    // and the CosyVoice3 flow DiT (its autoregressive decoder and speech tokenizer run one token at a time and do not).
-    static constexpr const char * kAmxDefaultStores = ",gigaam_asr.weights,crisperwhisper.weights,cosyvoice3.flow.dit.weights,";
+    // the CosyVoice3 flow DiT (its autoregressive decoder and speech tokenizer run one token at a time and do not), and
+    // Supertonic (its Q8_0 pointwise convs in the flow and vocoder; F16/F32 packages have no Q8_0 tensors to move).
+    static constexpr const char * kAmxDefaultStores =
+        ",gigaam_asr.weights,crisperwhisper.weights,cosyvoice3.flow.dit.weights,supertonic.weights,";
 
     bool amx_enabled_for_store() const {
         if (backend_type_ != BackendType::Cpu || amx::switched_off()) {
