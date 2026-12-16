@@ -971,6 +971,10 @@ four voices (F16 2), all in phrases where F16 also errs. On both backends the
 durations differ from the CPU ones by a few milliseconds (up to 8 ms), with the
 F16 package as well.
 
+In this fork, on a CPU with AMX-INT8 the Q8_0 pointwise kernels go to the AMX
+weight buffer (`supertonic.weights`; `AUDIOCPP_AMX_STORES=0` turns it off). Fork
+timings and quality are in the fork README.
+
 ## VibeVoice
 
 > [!WARNING]
