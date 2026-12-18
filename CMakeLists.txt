@@ -448,11 +448,24 @@ message(STATUS "Using ggml source: ${AUDIOCPP_GGML_SOURCE_DIR}")
 add_subdirectory("${AUDIOCPP_GGML_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/ggml")
 add_subdirectory(external/sentencepiece EXCLUDE_FROM_ALL)
 
+# clang-cl (Clang with the MSVC command line) does not take every GCC-style flag that GCC and Clang get here. It reads
+# -Wall as MSVC's /Wall, which is clang's -Weverything (hundreds of thousands of -Wc++98-compat, -Wpadded, ...
+# warnings): give it /W4 instead. It ignores -pedantic-errors and -ffp-contract=off with a warning; the latter goes
+# through /clang:, so the sources that need it keep it.
+if (CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+    set(AUDIOCPP_WARNING_ALL /W4)
+    set(AUDIOCPP_PEDANTIC_ERRORS "")
+    set(AUDIOCPP_FP_CONTRACT_OFF /clang:-ffp-contract=off)
+else()
+    set(AUDIOCPP_WARNING_ALL -Wall)
+    set(AUDIOCPP_PEDANTIC_ERRORS -pedantic-errors)
+    set(AUDIOCPP_FP_CONTRACT_OFF -ffp-contract=off)
+endif()
 add_compile_options(
-    $<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang>:-Wall>
+    $<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang>:${AUDIOCPP_WARNING_ALL}>
     $<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang>:-Wextra>
     $<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang>:-Wpedantic>
-    $<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang>:-pedantic-errors>
+    $<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang>:${AUDIOCPP_PEDANTIC_ERRORS}>
     $<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/permissive->
     $<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/utf-8>
 )
@@ -813,10 +826,10 @@ audiocpp_configure_runtime_object(engine_core)
 if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     # Keep multiply-add rounding identical to torch's CPU normal kernel.
     set_source_files_properties(src/framework/sampling/torch_cpu_random.cpp
-        PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+        PROPERTIES COMPILE_OPTIONS "${AUDIOCPP_FP_CONTRACT_OFF}")
     # Keep the float32 filter rounding identical to torchaudio's lfilter.
     set_source_files_properties(src/framework/audio/loudness.cpp
-        PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+        PROPERTIES COMPILE_OPTIONS "${AUDIOCPP_FP_CONTRACT_OFF}")
 endif()
 
 # These two small built-in model paths are kept outside the selectable composite list for now.
@@ -985,7 +998,7 @@ if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     set_source_files_properties(
         src/community_models/earshot_vad/runtime.cpp
         src/community_models/earshot_vad/earshot2.cpp
-        PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+        PROPERTIES COMPILE_OPTIONS "${AUDIOCPP_FP_CONTRACT_OFF}")
 endif()
 
 audiocpp_add_model(smart_turn
