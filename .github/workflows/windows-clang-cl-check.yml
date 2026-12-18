@@ -1,0 +1,105 @@
+name: windows-clang-cl-check
+
+# One-off check of the clang-cl build path and the optimized_v1 AMX tier on a GitHub Windows runner
+# (whatever CPU it has): the tier must turn itself off on a CPU without AMX and give the same text.
+
+on:
+  push:
+    branches:
+      - ci/windows-clang-cl-check
+  workflow_dispatch:
+
+jobs:
+  check:
+    name: Windows clang-cl + optimized_v1
+    runs-on: windows-2022
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: CPU
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_Processor | Format-List Name, Manufacturer, NumberOfCores, NumberOfLogicalProcessors
+          $c = Get-Command clang-cl.exe -ErrorAction SilentlyContinue
+          if ($c) { & $c.Source --version } else { "clang-cl: not on PATH" }
+          if (Test-Path "$env:ProgramFiles\LLVM\bin\clang-cl.exe") { & "$env:ProgramFiles\LLVM\bin\clang-cl.exe" --version } else { "no $env:ProgramFiles\LLVM" }
+
+      - name: Install LLVM if missing
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "$env:ProgramFiles\LLVM\bin\clang-cl.exe")) { choco install llvm -y --no-progress }
+          "$env:ProgramFiles\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build audiocpp_cli (clang-cl, gigaam_asr only)
+        shell: pwsh
+        run: |
+          .\scripts\build_windows.ps1 `
+            -Preset windows-cpu-release `
+            -Target audiocpp_cli `
+            -Compiler clang-cl `
+            -ModelSet custom `
+            -Models gigaam_asr `
+            -Version ci
+
+      - name: Build test-backend-ops in the same tree
+        shell: pwsh
+        run: |
+          $vsi = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $bat = "@echo off`r`ncall `"$vsi\VC\Auxiliary\Build\vcvars64.bat`" >nul || exit /b 1`r`nset `"PATH=%ProgramFiles%\LLVM\bin;%PATH%`"`r`ncmake -S . -B build\windows-cpu-release-clang-cl -DENGINE_BUILD_EXTENDED_TESTS=ON || exit /b 1`r`ncmake --build build\windows-cpu-release-clang-cl --target test-backend-ops || exit /b 1`r`n"
+          Set-Content -Path tbo-build.bat -Value $bat -Encoding ascii
+          cmd /c tbo-build.bat
+          exit $LASTEXITCODE
+
+      - name: Model
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path models | Out-Null
+          Invoke-WebRequest -Uri "https://huggingface.co/amx-community/GigaAM-v4-GGUF/resolve/main/gigaam-v4-rnnt-q8_0.gguf" -OutFile models\gigaam-v4-rnnt-q8_0.gguf
+          (Get-Item models\gigaam-v4-rnnt-q8_0.gguf).Length
+
+      - name: Text, default / optimized_v1 / optimized_v1 with GGML_OPTIMIZED_AMX=0
+        shell: pwsh
+        run: |
+          $bin = "build\windows-cpu-release-clang-cl\bin"
+          $threads = [Environment]::ProcessorCount
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          $md5 = [Security.Cryptography.MD5]::Create()
+          $fail = $false
+          foreach ($set in @("sample_16k", "speech")) {
+            $hashes = @{}
+            foreach ($cfg in @("default", "opt", "opt-noamx")) {
+              $ob = "out\$set-$cfg"
+              $a = @("--task", "asr", "--family", "gigaam_asr", "--model", "models\gigaam-v4-rnnt-q8_0.gguf", "--backend", "cpu", "--threads", "$threads")
+              if ($cfg -ne "default") { $a += @("--backend-impl", "optimized_v1") }
+              $a += @("--audio", "assets\resources\$set.wav", "--text-out", "$ob.txt", "--log")
+              if ($cfg -eq "opt-noamx") { $env:GGML_OPTIMIZED_AMX = "0" } else { Remove-Item Env:GGML_OPTIMIZED_AMX -ErrorAction SilentlyContinue }
+              $sw = [Diagnostics.Stopwatch]::StartNew()
+              & "$bin\audiocpp_cli.exe" @a > "$ob.log" 2>&1; $rc = $LASTEXITCODE
+              $sw.Stop()
+              Remove-Item Env:GGML_OPTIMIZED_AMX -ErrorAction SilentlyContinue
+              $isa = (Select-String -Path "$ob.log" -Pattern "optimized_v1 isa=\S+|implementation '[^']+' is unavailable[^\r\n]*" | Select-Object -First 1 | ForEach-Object { $_.Matches[0].Value })
+              $h = "-"
+              if (Test-Path "$ob.txt") { $t = [IO.File]::ReadAllText("$ob.txt") -replace "`r", ""; $h = ([BitConverter]::ToString($md5.ComputeHash([Text.Encoding]::UTF8.GetBytes($t))) -replace '-', '').ToLower().Substring(0, 12) }
+              $hashes[$cfg] = $h
+              "{0}`t{1}`trc={2}`t{3}`tmd5={4}`t{5:N2} s" -f $set, $cfg, $rc, $isa, $h, $sw.Elapsed.TotalSeconds
+              if ($rc -ne 0) { $fail = $true; Get-Content "$ob.log" -Tail 30 }
+            }
+            if ($hashes["opt"] -ne $hashes["opt-noamx"]) { "MISMATCH ${set}: optimized_v1 with and without the AMX tier"; $fail = $true }
+          }
+          if ($fail) { exit 1 }
+
+      - name: test-backend-ops --suite optimized_v1
+        shell: pwsh
+        run: |
+          & "build\windows-cpu-release-clang-cl\bin\test-backend-ops.exe" --suite optimized_v1 -b CPU --backend-impl optimized_v1 --threads 8 2>&1 | Tee-Object -FilePath out\tbo.txt | Select-Object -Last 40
+          exit $LASTEXITCODE
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-clang-cl-check
+          path: out/
