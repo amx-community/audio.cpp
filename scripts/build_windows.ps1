@@ -21,7 +21,9 @@ param(
     [string]$ModelSet = "full",
     [string]$Models = "",
     [string]$Version = "dev",
-    [string]$VsInstall = ""
+    [string]$VsInstall = "",
+    [ValidateSet("msvc", "clang-cl")]
+    [string]$Compiler = "msvc"
 )
 
 Set-StrictMode -Version Latest
@@ -160,6 +162,14 @@ function Find-VsInstall {
 function Find-MsvcCompiler {
     param([Parameter(Mandatory = $true)][string]$VsInstall)
     return Find-FirstFile @("$VsInstall\VC\Tools\MSVC\*\bin\Hostx64\x64\cl.exe")
+}
+
+function Find-ClangCl {
+    $cmd = Get-Command "clang-cl.exe" -ErrorAction SilentlyContinue
+    if ($cmd) {
+        return $cmd.Source
+    }
+    return Find-FirstFile @("$env:ProgramFiles\LLVM\bin\clang-cl.exe")
 }
 
 function Find-VsCMake {
@@ -306,14 +316,17 @@ function Resolve-CudaArchitectures {
 }
 
 function Assert-OpenMpConfigured {
-    param([Parameter(Mandatory = $true)][string]$BuildDir)
+    param(
+        [Parameter(Mandatory = $true)][string]$BuildDir,
+        [Parameter(Mandatory = $true)][string]$Hint
+    )
 
     $cache = Join-Path $BuildDir "CMakeCache.txt"
     if (-not (Test-Path $cache)) {
         throw "CMakeCache.txt was not created in $BuildDir"
     }
     if (-not (Select-String -Path $cache -Pattern "^GGML_OPENMP_ENABLED:INTERNAL=ON$" -Quiet)) {
-        throw "OpenMP was requested, but ggml did not configure GGML_OPENMP_ENABLED=ON. Install the MSVC OpenMP component and rerun."
+        throw "OpenMP was requested, but ggml did not configure GGML_OPENMP_ENABLED=ON. $Hint"
     }
 }
 
@@ -498,6 +511,20 @@ if (-not [string]::IsNullOrEmpty($Llamafile)) {
 }
 $isCudaPreset = $settings.EnableCuda -eq "ON"
 $isVulkanPreset = $settings.EnableVulkan -eq "ON"
+$useClangCl = $Compiler -eq "clang-cl"
+
+# clang-cl is an optional compiler for CPU-only builds; MSVC cl.exe stays the default.
+# Native Windows nvcc does not take clang-cl as its host compiler, and Vulkan builds are not wired for it.
+if ($useClangCl -and ($isCudaPreset -or $isVulkanPreset)) {
+    throw "-Compiler clang-cl is only supported with the windows-cpu-release preset; use the default MSVC compiler for $Preset."
+}
+$clangCl = ""
+if ($useClangCl) {
+    $clangCl = Find-ClangCl
+    if ($clangCl -eq "") {
+        throw "clang-cl.exe was not found on PATH or under $env:ProgramFiles\LLVM\bin. Install LLVM for Windows, or use the default MSVC compiler."
+    }
+}
 
 if ($isCudaPreset) {
     $cudaRoot = Find-CudaRoot
@@ -537,7 +564,12 @@ if ($cl -eq "" -or $cmake -eq "" -or $ninja -eq "" -or $mt -eq "" -or $rc -eq ""
 }
 
 Add-MsvcEnvironment $vsInstall $cl $mt
+if ($useClangCl) {
+    # Put LLVM ahead of the Build Tools, so its lld-link and libomp are the ones found.
+    $env:PATH = ((Split-Path $clangCl -Parent), $env:PATH) -join [IO.Path]::PathSeparator
+}
 Add-PathFront (Split-Path $ninja -Parent)
+$compilerPath = if ($useClangCl) { $clangCl } else { $cl }
 $arch = if ($isCudaPreset) { Resolve-CudaArchitectures } else { "" }
 
 if ($isCudaPreset) {
@@ -552,6 +584,9 @@ if ($isVulkanPreset) {
 }
 Write-Host "Visual Studio Build Tools: $vsInstall"
 Write-Host "MSVC: $cl"
+if ($useClangCl) {
+    Write-Host "Compiler: clang-cl $clangCl"
+}
 Write-Host "CMake: $cmake"
 Write-Host "Ninja: $ninja"
 Write-Host "Windows SDK: $(Split-Path $mt -Parent)"
@@ -580,29 +615,43 @@ if ($Models -ne "") {
 }
 Write-Host "audio.cpp version: $Version"
 
+# A clang-cl build gets its own directory next to the MSVC one, so the two never share a CMake cache.
+$buildName = if ($useClangCl) { "$Preset-clang-cl" } else { $Preset }
+
 if ($Clean) {
-    $buildDirForClean = Join-Path (Join-Path (Split-Path $PSScriptRoot -Parent) "build") $Preset
+    $buildDirForClean = Join-Path (Join-Path (Split-Path $PSScriptRoot -Parent) "build") $buildName
     Invoke-Checked $cmake @("--build", $buildDirForClean, "--target", "clean")
     exit 0
 }
 
 $sourceDir = Split-Path $PSScriptRoot -Parent
-$buildDir = Join-Path (Join-Path $sourceDir "build") $Preset
+$buildDir = Join-Path (Join-Path $sourceDir "build") $buildName
 
 $configureArgs = @(
     "-S", $sourceDir,
     "-B", $buildDir,
     "-G", "Ninja",
     "-DCMAKE_BUILD_TYPE=$($settings.BuildType)",
-    "-DCMAKE_C_COMPILER=$(Convert-ToCMakePath $cl)",
-    "-DCMAKE_CXX_COMPILER=$(Convert-ToCMakePath $cl)",
+    "-DCMAKE_C_COMPILER=$(Convert-ToCMakePath $compilerPath)",
+    "-DCMAKE_CXX_COMPILER=$(Convert-ToCMakePath $compilerPath)",
     "-DCMAKE_C_FLAGS=/utf-8",
     "-DCMAKE_CXX_FLAGS=/utf-8 /EHsc",
     "-DCMAKE_MAKE_PROGRAM=$(Convert-ToCMakePath $ninja)",
     "-DCMAKE_MT=$(Convert-ToCMakePath $mt)",
-    "-DCMAKE_RC_COMPILER=$(Convert-ToCMakePath $rc)",
-    "-DOpenMP_C_FLAGS=/openmp:experimental",
-    "-DOpenMP_CXX_FLAGS=/openmp:experimental",
+    "-DCMAKE_RC_COMPILER=$(Convert-ToCMakePath $rc)"
+)
+if ($useClangCl) {
+    # OpenMP: CMake's FindOpenMP picks clang's own flags and LLVM's libomp.
+    # CMake does not record that clang-cl simulates MSVC for the ASM language ggml enables; without this, the next
+    # configure treats it as GNU-style Clang, Ninja switches to forward slashes and everything rebuilds once.
+    $configureArgs += "-DCMAKE_ASM_SIMULATE_ID=MSVC"
+} else {
+    $configureArgs += @(
+        "-DOpenMP_C_FLAGS=/openmp:experimental",
+        "-DOpenMP_CXX_FLAGS=/openmp:experimental"
+    )
+}
+$configureArgs += @(
     "-DENGINE_ENABLE_CUDA=$($settings.EnableCuda)",
     "-DENGINE_ENABLE_OPENMP=ON",
     "-DENGINE_ENABLE_CUDA_GRAPHS=$($settings.EnableCudaGraphs)",
@@ -644,7 +693,8 @@ if ($isCudaPreset -and $arch -ne "") {
 }
 
 Invoke-Checked $cmake $configureArgs
-Assert-OpenMpConfigured $buildDir
+$openMpHint = if ($useClangCl) { "Check that LLVM's libomp (libomp.lib, libomp.dll) is installed next to clang-cl and rerun." } else { "Install the MSVC OpenMP component and rerun." }
+Assert-OpenMpConfigured $buildDir $openMpHint
 
 if ($ConfigureOnly) {
     exit 0
@@ -658,6 +708,16 @@ if ($Target -ne "") {
 
 Write-Host "Build jobs: $effectiveJobs"
 Invoke-Checked $cmake $buildArgs
+
+if ($useClangCl) {
+    # clang-cl binaries use LLVM's OpenMP runtime: put libomp.dll next to them so they run outside an LLVM shell.
+    $libomp = Join-Path (Split-Path $clangCl -Parent) "libomp.dll"
+    $binDir = Join-Path $buildDir "bin"
+    if ((Test-Path $libomp) -and (Test-Path $binDir)) {
+        Copy-Item -Path $libomp -Destination $binDir -Force
+        Write-Host "Copied $libomp to $binDir"
+    }
+}
 
 if ($RunTests) {
     # Unit tests live under ENGINE_BUILD_TESTS; flip ON above, build everything

@@ -11,7 +11,7 @@ This document covers native Windows builds and release zip packaging.
 
 The Visual Studio IDE is not required.
 
-Use MSVC `cl.exe` as the compiler. For CUDA builds, `cl.exe` is also used as the CUDA host compiler. Native Windows `nvcc` does not support `clang-cl` as its host compiler.
+Use MSVC `cl.exe` as the compiler. For CUDA builds, `cl.exe` is also used as the CUDA host compiler. Native Windows `nvcc` does not support `clang-cl` as its host compiler. CPU-only builds can optionally use `clang-cl` instead; see [Optional clang-cl for CPU Builds](#optional-clang-cl-for-cpu-builds).
 
 ## Native Builds
 
@@ -103,6 +103,21 @@ The Windows build script supports explicit CPU architecture selection:
 | Portable | `-CpuArch baseline` | You want the broadest compatibility. | Slowest, avoids AVX/AVX2/AVX512 selection. |
 
 `-NativeCpu ON/OFF` is still available for compatibility, but release packaging should prefer `-CpuArch`.
+
+## Optional clang-cl for CPU Builds
+
+MSVC `cl.exe` is the default compiler. For CPU-only builds, the build script can use LLVM's `clang-cl` instead:
+
+```powershell
+.\scripts\build_windows.ps1 -Preset windows-cpu-release -Target audiocpp_cli -Compiler clang-cl
+```
+
+- Install LLVM for Windows (it provides `clang-cl`, `lld-link`, compiler-rt and `libomp`) in addition to the Build Tools, which still provide the Windows SDK and the MSVC libraries. The script uses `clang-cl.exe` from `PATH`, or from `%ProgramFiles%\LLVM\bin`.
+- Only the `windows-cpu-release` preset is supported. CUDA builds need `cl.exe` as the `nvcc` host compiler.
+- The build is written to `build\windows-cpu-release-clang-cl`, next to the MSVC build directory.
+- OpenMP comes from LLVM's `libomp` instead of the MSVC runtime; the script copies `libomp.dll` next to the built binaries.
+- `clang-cl` can also build the opt-in `--backend-impl optimized_v1` CPU implementation, which MSVC cannot compile. CMake links compiler-rt's builtins for its runtime CPU feature checks.
+- Prebuilt release zips are still built with MSVC.
 
 ## Prebuilt Release Zips
 
