@@ -198,6 +198,7 @@ In server configs, put the same keys and values in the model's `session_options`
 | `qwen3_tts.talker_weight_type` | `native`, `f32`, `f16`, `bf16`, `q8_0` | inherits `weight_type` | Explicit talker weight storage override. |
 | `qwen3_tts.speech_encoder_weight_type` | `native`, `f32`, `f16`, `bf16`, `q8_0` | `native` | Reference speech encoder matmul weight storage. |
 | `qwen3_tts.speech_decoder_weight_type` | `native`, `f32`, `f16`, `bf16`, `q8_0` | `native` | Speech decoder matmul weight storage. |
+| `qwen3_tts.conv1d_direct` | `off`, `auto`, `scalar`, `avx2`, `avx512` | `off` | Speech decoder convolutions through the direct CPU kernels; see "Speech decoder on CPU". |
 | `qwen3_tts.conv_weight_type` | `native`, `f32`, `f16` | `f32`; `f16` with `cuda_perf` | Speech tokenizer and speaker encoder convolution weight storage. |
 | `qwen3_tts.talker_graph_arena_mb` | positive integer | `32` | Talker graph arena. |
 | `qwen3_tts.speech_encoder_graph_arena_mb` | positive integer | `32` | Reference speech encoder graph arena. |
@@ -207,6 +208,31 @@ In server configs, put the same keys and values in the model's `session_options`
 | `qwen3_tts.code_predictor_constant_context_mb` | positive integer | `4` | Code predictor constant tensor context. |
 | `qwen3_tts.speech_decoder_constant_context_mb` | positive integer | `4` | Speech decoder constant tensor context. |
 | `qwen3_tts.exec_plan` | JSON object of component plans, encoded as a string | `{}` | `{"speech_decoder":{"impl":"rknn","artifacts":{"main":"/models/decoder.rknn","first":"/models/decoder-first.rknn","window":"/models/decoder-window.rknn"}}}` selects the NPU decoder and skips GGML decoder weights. `main` is required; `first` optionally uses a smaller engine for the first streaming group; `window` optionally streams with window semantics. No decoder-specific params. See [component execution plans](../build/rockchip-npu.md#component-execution-plans). |
+
+## Speech decoder on CPU
+
+With `qwen3_tts.conv1d_direct=auto` a CPU session runs the convolutional part of the speech decoder (the input and
+output convolutions, the transposed convolutions and the residual units with their SnakeBeta activations) through
+`conv1d_direct` ([neural_modules.md](../framework/neural_modules.md)) instead of `ggml_conv_1d`,
+`ggml_conv_transpose_1d` and a scalar `sin`. `auto` uses AVX-512F or AVX2+FMA when the CPU has them and keeps the ggml
+graphs on other CPUs and on every non-CPU backend. `scalar`, `avx2` and `avx512` force one kernel and are rejected on a
+non-CPU session or a CPU without it; `scalar` is a reference, slower than the ggml graphs. The vector kernels need GCC
+or Clang: an MSVC build has only `scalar`, and `auto` keeps the ggml graphs there. These convolutions keep F32 weights
+whatever `conv_weight_type` says. Both streaming decoders use them too.
+
+The default `off` keeps the previous output bit for bit. With the kernels the waveform differs by float rounding: more
+than 100 dB SNR with F32 linear weights (`speech_decoder_weight_type=f32`), 57 to 94 dB with the Q8_0 GGUF, whose linear
+layers quantize activations and amplify the last bits. The output does not depend on the thread count.
+
+Measured with the Q8_0 GGUF of the 1.7B Base model, voice cloning with a 5.3 s reference, six lines of 2 to 4 s, median of
+interleaved runs. Decoder time is per codec frame (80 ms) of new audio and includes decoding the reference with every line.
+
+| CPU | threads | decoder `off` -> `auto` | real-time factor `off` -> `auto` |
+|---|---:|---|---|
+| AMD Ryzen 9 5950X (AVX2) | 6 | 121 ms -> 33 ms | 2.91 -> 1.75 |
+| AMD Ryzen 9 5950X (AVX2) | 12 | 106 ms -> 21 ms | 2.57 -> 1.47 |
+| Intel Xeon Gold 5412U (AVX-512) | 6 | 99 ms -> 23 ms | 2.18 -> 1.21 |
+| Intel Xeon Gold 5412U (AVX-512) | 12 | 84 ms -> 12 ms | 1.59 -> 0.69 |
 
 ## Rockchip NPU decoder
 
