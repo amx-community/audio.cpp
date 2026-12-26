@@ -10,6 +10,9 @@
 // left state, the zero padding and the input activation, so pad, concat and the pre-activation need no graph nodes;
 // bias, a post-activation and a residual add are applied when the tile is stored.
 //
+// Wide channels gain less from the shorter dot products and still from the missing im2col copy and a packed kernel: the
+// Qwen3 speech tokenizer decoder (96-1536 channels) runs through it as well.
+//
 // The op runs only on the ggml CPU backend and is chosen per session: a model resolves the policy of its session
 // (usually a session option declared in its model spec) with select(policy, backend type) and puts the resulting kernel
 // into every Params and gate call. On any other backend `auto` resolves to Isa::Off and the model keeps its
@@ -59,6 +62,13 @@ std::vector<float> pack_weight(const float * weight, int64_t out_channels, int64
 std::vector<float> pack_transposed_weight(const float * weight, int64_t in_channels, int64_t out_channels,
                                           int64_t kernel, int64_t stride);
 
+// ConvTranspose1d weight [IC][OC][K] (PyTorch order) with stride s, K = J * s -> [OC * s][IC][J], the weight of its
+// polyphase form for pack_weight: a stride-1 Conv1d with J taps and OC * s outputs, for any stride. Output channel
+// oc * s + r of that convolution at step m, over x with J - 1 zero (or history) frames in front, is frame m * s + r of
+// channel oc: the first T * s frames of the transposed convolution. Throws unless K % s == 0.
+std::vector<float> polyphase_weight(const float * weight, int64_t in_channels, int64_t out_channels, int64_t kernel,
+                                    int64_t stride);
+
 struct Params {
     int64_t in_channels = 0;
     int64_t out_channels = 0;
@@ -77,6 +87,11 @@ struct Params {
     int64_t out_length = 0;
     // The kernel from select(); Isa::Off is rejected by conv().
     Isa isa = Isa::Off;
+    // SnakeBeta applied to x and to the state as they are gathered: v + sin(a v)^2 b with a = pre_snake_alpha[ci] and
+    // b = pre_snake_gain[ci] (host F32 [IC] each, read when the graph runs); null = none. Not combined with pre_slope,
+    // not for the transposed form.
+    const float * pre_snake_alpha = nullptr;
+    const float * pre_snake_gain = nullptr;
 };
 
 // Conv1d (stride 1): y [T_out, OC] = post(conv(pad(concat(state, pre(x)))) + bias) + residual,

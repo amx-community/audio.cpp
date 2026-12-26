@@ -256,8 +256,109 @@ void repeat(Isa isa, const float * src, float * out, int64_t n, int64_t s) {
     repeat_scalar(src, out, n, s);
 }
 
+// SnakeBeta, dst[i] = v + sin(a v)^2 b.
+void snake_scalar(const float * src, float * dst, int64_t n, float a, float b) {
+    for (int64_t i = 0; i < n; ++i) {
+        const float s = std::sin(a * src[i]);
+        dst[i] = src[i] + s * s * b;
+    }
+}
+
+#ifdef ENGINE_CONV1D_DIRECT_X86
+
+// sin(z)^2 = sin(r)^2 for r = z - k pi (the sign drops out), r in [-pi/2, pi/2] by Cody-Waite reduction, then the Taylor
+// series of sin to r^13 (truncation below 1e-8 at pi/2).
+constexpr float kPi1 = 3.140625F;
+constexpr float kPi2 = 9.67502593994140625e-4F;
+constexpr float kPi3 = 1.509957990978376432e-7F;
+constexpr float kInvPi = 0.31830988618379067F;
+constexpr float kSin13 = 1.6059043836821613e-10F;
+constexpr float kSin11 = -2.5052108385441720e-08F;
+constexpr float kSin9 = 2.7557319223985893e-06F;
+constexpr float kSin7 = -1.9841269841269841e-04F;
+constexpr float kSin5 = 8.3333333333333333e-03F;
+constexpr float kSin3 = -1.6666666666666667e-01F;
+
+__attribute__((target("avx512f"))) inline __m512 snake512(__m512 v, __m512 va, __m512 vb) {
+    const __m512 z = _mm512_mul_ps(va, v);
+    const __m512 k = _mm512_roundscale_ps(_mm512_mul_ps(z, _mm512_set1_ps(kInvPi)),
+                                          _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m512 r = _mm512_fnmadd_ps(k, _mm512_set1_ps(kPi1), z);
+    r = _mm512_fnmadd_ps(k, _mm512_set1_ps(kPi2), r);
+    r = _mm512_fnmadd_ps(k, _mm512_set1_ps(kPi3), r);
+    const __m512 r2 = _mm512_mul_ps(r, r);
+    __m512 p = _mm512_fmadd_ps(_mm512_set1_ps(kSin13), r2, _mm512_set1_ps(kSin11));
+    p = _mm512_fmadd_ps(p, r2, _mm512_set1_ps(kSin9));
+    p = _mm512_fmadd_ps(p, r2, _mm512_set1_ps(kSin7));
+    p = _mm512_fmadd_ps(p, r2, _mm512_set1_ps(kSin5));
+    p = _mm512_fmadd_ps(p, r2, _mm512_set1_ps(kSin3));
+    const __m512 s = _mm512_fmadd_ps(_mm512_mul_ps(p, r2), r, r);
+    return _mm512_add_ps(v, _mm512_mul_ps(_mm512_mul_ps(s, s), vb));
+}
+
+__attribute__((target("avx2,fma"))) inline __m256 snake256(__m256 v, __m256 va, __m256 vb) {
+    const __m256 z = _mm256_mul_ps(va, v);
+    const __m256 k = _mm256_round_ps(_mm256_mul_ps(z, _mm256_set1_ps(kInvPi)),
+                                     _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m256 r = _mm256_fnmadd_ps(k, _mm256_set1_ps(kPi1), z);
+    r = _mm256_fnmadd_ps(k, _mm256_set1_ps(kPi2), r);
+    r = _mm256_fnmadd_ps(k, _mm256_set1_ps(kPi3), r);
+    const __m256 r2 = _mm256_mul_ps(r, r);
+    __m256 p = _mm256_fmadd_ps(_mm256_set1_ps(kSin13), r2, _mm256_set1_ps(kSin11));
+    p = _mm256_fmadd_ps(p, r2, _mm256_set1_ps(kSin9));
+    p = _mm256_fmadd_ps(p, r2, _mm256_set1_ps(kSin7));
+    p = _mm256_fmadd_ps(p, r2, _mm256_set1_ps(kSin5));
+    p = _mm256_fmadd_ps(p, r2, _mm256_set1_ps(kSin3));
+    const __m256 s = _mm256_fmadd_ps(_mm256_mul_ps(p, r2), r, r);
+    return _mm256_add_ps(v, _mm256_mul_ps(_mm256_mul_ps(s, s), vb));
+}
+
+// The tails go through the same vector code: where a gather begins and ends depends on the number of threads, and the
+// result must not.
+__attribute__((target("avx512f"))) void snake_avx512(const float * src, float * dst, int64_t n, float a, float b) {
+    const __m512 va = _mm512_set1_ps(a);
+    const __m512 vb = _mm512_set1_ps(b);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        _mm512_storeu_ps(dst + i, snake512(_mm512_loadu_ps(src + i), va, vb));
+    }
+    if (i < n) {
+        const __mmask16 m = static_cast<__mmask16>((1U << (n - i)) - 1U);
+        _mm512_mask_storeu_ps(dst + i, m, snake512(_mm512_maskz_loadu_ps(m, src + i), va, vb));
+    }
+}
+
+__attribute__((target("avx2,fma"))) void snake_avx2(const float * src, float * dst, int64_t n, float a, float b) {
+    const __m256 va = _mm256_set1_ps(a);
+    const __m256 vb = _mm256_set1_ps(b);
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        _mm256_storeu_ps(dst + i, snake256(_mm256_loadu_ps(src + i), va, vb));
+    }
+    if (i < n) {
+        alignas(32) float tail[8] = {};
+        std::memcpy(tail, src + i, static_cast<size_t>(n - i) * sizeof(float));
+        _mm256_store_ps(tail, snake256(_mm256_load_ps(tail), va, vb));
+        std::memcpy(dst + i, tail, static_cast<size_t>(n - i) * sizeof(float));
+    }
+}
+
+#endif
+
+void snake(Isa isa, const float * src, float * dst, int64_t n, float a, float b) {
+#ifdef ENGINE_CONV1D_DIRECT_X86
+    if (isa == Isa::Avx512) {
+        return snake_avx512(src, dst, n, a, b);
+    }
+    if (isa == Isa::Avx2) {
+        return snake_avx2(src, dst, n, a, b);
+    }
+#endif
+    snake_scalar(src, dst, n, a, b);
+}
+
 // One input row of the virtual input [pad_left zeros][state][pre(x)][pad_right zeros...]; columns [v0, v0 + n),
-// zero past the end.
+// zero past the end. SnakeBeta is applied to the state too.
 void gather_row(Isa isa, const Operands & o, int64_t ci, int64_t v0, int64_t n, float * out) {
     const Params & p = *o.p;
     const int64_t l0 = p.pad_left;
@@ -271,12 +372,23 @@ void gather_row(Isa isa, const Operands & o, int64_t ci, int64_t v0, int64_t n, 
     for (; c < n && v0 + c < l0; ++c) {
         out[c] = 0.0F;
     }
-    for (; c < n && v0 + c < l1; ++c) {
+    const bool snakes = p.pre_snake_alpha != nullptr;
+    const int64_t state_end = std::min(n, l1 - v0);
+    if (snakes && c < state_end) {
+        snake(isa, ss + (v0 + c - l0), out + c, state_end - c, p.pre_snake_alpha[ci], p.pre_snake_gain[ci]);
+        c = state_end;
+    }
+    for (; c < state_end; ++c) {
         out[c] = ss[v0 + c - l0];
     }
     const int64_t x_end = std::min(n, l2 - v0);
     if (c < x_end) {
-        copy_act(isa, xs + (v0 + c - l1), out + c, x_end - c, p.pre_slope);
+        const float * src = xs + (v0 + c - l1);
+        if (snakes) {
+            snake(isa, src, out + c, x_end - c, p.pre_snake_alpha[ci], p.pre_snake_gain[ci]);
+        } else {
+            copy_act(isa, src, out + c, x_end - c, p.pre_slope);
+        }
         c = x_end;
     }
     if (c < n) {
@@ -807,6 +919,28 @@ std::vector<float> pack_transposed_weight(const float * weight, int64_t in_chann
     return out;
 }
 
+std::vector<float> polyphase_weight(const float * weight, int64_t in_channels, int64_t out_channels, int64_t kernel,
+                                    int64_t stride) {
+    if (stride <= 0 || kernel <= 0 || kernel % stride != 0) {
+        throw std::runtime_error("conv1d_direct: the polyphase form needs a kernel that is a multiple of the stride");
+    }
+    const int64_t taps = kernel / stride;
+    std::vector<float> out(static_cast<size_t>(out_channels * stride * in_channels * taps));
+    for (int64_t i = 0; i < in_channels; ++i) {
+        for (int64_t o = 0; o < out_channels; ++o) {
+            const float * w = weight + (i * out_channels + o) * kernel;
+            for (int64_t r = 0; r < stride; ++r) {
+                for (int64_t j = 0; j < taps; ++j) {
+                    // tap j sees the input taps - 1 - j frames back
+                    out[static_cast<size_t>(((o * stride + r) * in_channels + i) * taps + j)] =
+                        w[(taps - 1 - j) * stride + r];
+                }
+            }
+        }
+    }
+    return out;
+}
+
 ggml_tensor * conv(ggml_context * ctx, ggml_tensor * x, ggml_tensor * state, ggml_tensor * packed_weight,
                    ggml_tensor * bias, ggml_tensor * residual, const Params * params) {
     const Params & p = *params;
@@ -819,6 +953,10 @@ ggml_tensor * conv(ggml_context * ctx, ggml_tensor * x, ggml_tensor * state, ggm
     }
     if (state != nullptr && (state->type != GGML_TYPE_F32 || state->ne[1] != p.in_channels || state->nb[0] != sizeof(float))) {
         throw std::runtime_error("conv1d_direct: state must be F32 [S, IC]");
+    }
+    if ((p.pre_snake_alpha == nullptr) != (p.pre_snake_gain == nullptr) ||
+        (p.pre_snake_alpha != nullptr && (p.pre_slope != 1.0F || p.transposed))) {
+        throw std::runtime_error("conv1d_direct: SnakeBeta needs alpha and gain, no pre_slope and a plain Conv1d");
     }
     const int64_t S = state == nullptr ? 0 : state->ne[0];
     int64_t T_out = 0;
