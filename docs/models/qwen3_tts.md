@@ -199,7 +199,8 @@ In server configs, put the same keys and values in the model's `session_options`
 | `qwen3_tts.talker_weight_type` | `native`, `f32`, `f16`, `bf16`, `q8_0` | inherits `weight_type` | Explicit talker weight storage override. |
 | `qwen3_tts.speech_encoder_weight_type` | `native`, `f32`, `f16`, `bf16`, `q8_0` | `native` | Reference speech encoder matmul weight storage. |
 | `qwen3_tts.speech_decoder_weight_type` | `native`, `f32`, `f16`, `bf16`, `q8_0` | `native` | Speech decoder matmul weight storage. |
-| `qwen3_tts.conv_weight_type` | `native`, `f32`, `f16` | `f32`; `f16` with `cuda_perf` | Speech tokenizer and speaker encoder convolution weight storage. |
+| `qwen3_tts.conv1d_direct` | `auto`, `off`, `scalar`, `avx2`, `avx512` | `auto` (fork) | Speech decoder convolutions through the direct CPU kernels; see "Speech decoder on CPU". |
+| `qwen3_tts.conv_weight_type` | `native`, `f32`, `f16` | `f32`; `f16` with `cuda_perf` | Speech tokenizer and speaker encoder convolution weight storage. The speech decoder convolutions that run through `conv1d_direct` ignore it. |
 | `qwen3_tts.talker_graph_arena_mb` | positive integer | `32` | Talker graph arena. |
 | `qwen3_tts.speech_encoder_graph_arena_mb` | positive integer | `32` | Reference speech encoder graph arena. |
 | `qwen3_tts.speech_decoder_graph_arena_mb` | positive integer | `32` | Speech decoder graph arena. |
@@ -208,6 +209,40 @@ In server configs, put the same keys and values in the model's `session_options`
 | `qwen3_tts.code_predictor_constant_context_mb` | positive integer | `4` | Code predictor constant tensor context. |
 | `qwen3_tts.speech_decoder_constant_context_mb` | positive integer | `4` | Speech decoder constant tensor context. |
 | `qwen3_tts.exec_plan` | JSON object of component plans, encoded as a string | `{}` | `{"speech_decoder":{"impl":"rknn","artifacts":{"main":"/models/decoder.rknn","first":"/models/decoder-first.rknn","window":"/models/decoder-window.rknn"}}}` selects the NPU decoder and skips GGML decoder weights. `main` is required; `first` optionally uses a smaller engine for the first streaming group; `window` optionally streams with window semantics. No decoder-specific params. See [component execution plans](../build/rockchip-npu.md#component-execution-plans). |
+
+## Speech decoder on CPU
+
+With `qwen3_tts.conv1d_direct=auto`, the default in this fork, a CPU session runs the convolutional part of the speech
+decoder (the input and output convolutions, the transposed convolutions and the residual units with their SnakeBeta
+activations) through `conv1d_direct` ([neural_modules.md](../framework/neural_modules.md)) instead of `ggml_conv_1d`,
+`ggml_conv_transpose_1d` and a scalar `sin`. `auto` takes the best kernel of the CPU:
+
+| CPU | kernel |
+|---|---|
+| AMX-BF16 | the wide convolutions on AMX-BF16 tiles, the rest on AVX-512; `AUDIOCPP_QWEN3_CODEC_AMX=0` or `AUDIOCPP_AMX=0` leaves the AVX-512 kernel for all |
+| AVX-512F | AVX-512, F32 weights |
+| AVX2+FMA | AVX2, F32 weights |
+| others, and every non-CPU backend | the ggml graphs |
+
+`off` keeps the ggml graphs, bit for bit. `scalar`, `avx2` and `avx512` force one F32 kernel and are rejected on a
+non-CPU session or a CPU without it; `scalar` is a reference, slower than the ggml graphs. The vector kernels need GCC
+or Clang: an MSVC build has only `scalar`, and `auto` keeps the ggml graphs there. These convolutions keep their own
+packed weights whatever `conv_weight_type` says. Both streaming decoders use them too.
+
+The waveform differs from `off` by rounding. F32 kernels: more than 100 dB SNR with F32 linear weights
+(`speech_decoder_weight_type=f32`), 57 to 94 dB with the Q8_0 GGUF, whose linear layers quantize activations and amplify
+the last bits. AMX tiles: 50 to 56 dB with Q8_0. The output does not depend on the thread count.
+
+Measured with the Q8_0 GGUF of the 1.7B Base model, voice cloning with a 5.3 s reference, six lines of 2 to 4 s, median of
+interleaved runs, no AMX and one line at a time. "Upstream" decodes the reference with every line on the ggml graphs; "this
+fork" has the direct kernels and `reference_decoder_cache`. Decoder time is per codec frame (80 ms) of new audio.
+
+| CPU | threads | decoder, upstream -> this fork | real-time factor |
+|---|---:|---|---|
+| AMD Ryzen 9 5950X (AVX2) | 6 | 121 ms -> 11.4 ms | 2.91 -> 1.45 |
+| AMD Ryzen 9 5950X (AVX2) | 12 | 106 ms -> 8.5 ms | 2.57 -> 1.32 |
+| Intel Xeon Gold 5412U (AVX-512, AMX off) | 6 | 99 ms -> 8.0 ms | 2.18 -> 1.02 |
+| Intel Xeon Gold 5412U (AVX-512, AMX off) | 12 | 84 ms -> 4.3 ms | 1.59 -> 0.59 |
 
 ## Rockchip NPU decoder
 
