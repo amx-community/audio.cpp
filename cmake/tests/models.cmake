@@ -420,6 +420,7 @@ if (fish_audio IN_LIST AUDIOCPP_LINKED_MODELS)
     set(AUDIOCPP_FISH_AUDIO_TEST_MODEL "" CACHE FILEPATH "Local Fish Audio S2 GGUF for the native batching test")
     add_engine_test_target(fish_audio_batch_test tests/fish_audio/batch_test.cpp)
     add_engine_test_target(fish_dac_metal_parity_test tests/fish_audio/codec_metal_parity_test.cpp)
+    add_engine_test(fish_dac_amx_test tests/fish_audio/codec_amx_test.cpp)
     # Wraps cudaMalloc/cudaFree at link time, so it needs GNU-style --wrap and ggml-cuda linked into the test.
     set(AUDIOCPP_FISH_BATCH_ALLOC_TEST OFF)
     if (ENGINE_ENABLE_CUDA AND NOT BUILD_SHARED_LIBS AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
