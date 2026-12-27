@@ -2247,43 +2247,81 @@ struct q8_0_row_block {
 };
 
 constexpr int kQ8RowsMax = 12;
+constexpr int kQ8ColsMax = 4;
 
-template <int ROWS>
+// ROWS inputs against COLS * 16 columns. COLD: the weight comes from memory. The hardware prefetchers alone do not keep
+// enough reads in flight for one stream; several columns at a time and a prefetch two blocks ahead do.
+template <int ROWS, int COLS, bool COLD>
 void tinygemm_kernel_q8_0_rows(int KB, const block_q8_0 * RESTRICT A, const q8_0_row_block * RESTRICT R,
                                const char * RESTRICT B, float * RESTRICT C, int ldc) {
     constexpr int TILE_SIZE = TILE_N * sizeof(block_q8_0);
     const __m512i off = _mm512_set1_epi8(static_cast<char>(0x80));
 
-    __m512  vc[ROWS];
-    __m512i vs[ROWS];
-    Unroll<ROWS>{}([&](auto row) { vc[row] = _mm512_setzero_ps(); });
+    __m512  vc[ROWS * COLS];
+    __m512i vs[ROWS * COLS];
+    Unroll<ROWS * COLS>{}([&](auto j) { vc[j] = _mm512_setzero_ps(); });
 
     for (int i = 0; i < KB; ++i, B += TILE_SIZE) {
-        Unroll<ROWS>{}([&](auto row) { vs[row] = _mm512_set1_epi32(R[row * KB + i].comp); });
+        Unroll<ROWS * COLS>{}([&](auto j) { vs[j] = _mm512_set1_epi32(R[(j / COLS) * KB + i].comp); });
         Unroll<8>{}([&](auto k) {
-            const __m512i vb = _mm512_xor_si512(_mm512_loadu_si512((const __m512i *)(B + k * 64)), off);
-            Unroll<ROWS>{}([&](auto row) {
-                int32_t a;
-                memcpy(&a, A[row * KB + i].qs + k * 4, sizeof(a));
-                vs[row] = _mm512_dpbusd_epi32(vs[row], vb, _mm512_set1_epi32(a));
+            Unroll<COLS>{}([&](auto col) {
+                const char * b_ptr = B + PACKED_INDEX(col, 0, KB, TILE_SIZE) + k * 64;
+                if constexpr (COLD) {
+                    _mm_prefetch(b_ptr + 2 * TILE_SIZE, _MM_HINT_T0);
+                }
+                const __m512i vb = _mm512_xor_si512(_mm512_loadu_si512((const __m512i *) b_ptr), off);
+                Unroll<ROWS>{}([&](auto row) {
+                    int32_t a;
+                    memcpy(&a, A[row * KB + i].qs + k * 4, sizeof(a));
+                    vs[row * COLS + col] = _mm512_dpbusd_epi32(vs[row * COLS + col], vb, _mm512_set1_epi32(a));
+                });
             });
         });
-        const __m512 vd0 = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(B + TILE_N * TILE_K)));
-        Unroll<ROWS>{}([&](auto row) {
-            const __m512 vd1 = _mm512_set1_ps(R[row * KB + i].d);
-            vc[row] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(vs[row]), _mm512_mul_ps(vd0, vd1), vc[row]);
+        Unroll<COLS>{}([&](auto col) {
+            const char * b_ptr = B + PACKED_INDEX(col, 0, KB, TILE_SIZE) + TILE_N * TILE_K;
+            const __m512 vd0 = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) b_ptr));
+            Unroll<ROWS>{}([&](auto row) {
+                const __m512 vd1 = _mm512_set1_ps(R[row * KB + i].d);
+                __m512 & acc = vc[row * COLS + col];
+                acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(vs[row * COLS + col]), _mm512_mul_ps(vd0, vd1), acc);
+            });
         });
     }
 
-    Unroll<ROWS>{}([&](auto row) { _mm512_storeu_ps(C + row * ldc, vc[row]); });
+    Unroll<ROWS * COLS>{}([&](auto j) { _mm512_storeu_ps(C + (j / COLS) * ldc + (j % COLS) * TILE_N, vc[j]); });
 }
 
 using q8_0_rows_kernel_t = void (*)(int, const block_q8_0 *, const q8_0_row_block *, const char *, float *, int);
-const q8_0_rows_kernel_t q8_0_rows_kernels[kQ8RowsMax] = {
-    tinygemm_kernel_q8_0_rows<1>,  tinygemm_kernel_q8_0_rows<2>,  tinygemm_kernel_q8_0_rows<3>,
-    tinygemm_kernel_q8_0_rows<4>,  tinygemm_kernel_q8_0_rows<5>,  tinygemm_kernel_q8_0_rows<6>,
-    tinygemm_kernel_q8_0_rows<7>,  tinygemm_kernel_q8_0_rows<8>,  tinygemm_kernel_q8_0_rows<9>,
-    tinygemm_kernel_q8_0_rows<10>, tinygemm_kernel_q8_0_rows<11>, tinygemm_kernel_q8_0_rows<12>,
+
+// so many columns fit in the registers next to ROWS rows
+inline constexpr int q8_0_cols_max(int rows) {
+    return std::min(kQ8ColsMax, kQ8RowsMax / rows);
+}
+
+template <int ROWS, int COLS>
+constexpr q8_0_rows_kernel_t q8_0_cold_kernel() {
+    if constexpr (COLS <= q8_0_cols_max(ROWS)) {
+        return tinygemm_kernel_q8_0_rows<ROWS, COLS, true>;
+    } else {
+        return nullptr;
+    }
+}
+
+struct q8_0_rows_kernels {
+    q8_0_rows_kernel_t cold[kQ8ColsMax]; // [COLS - 1]
+    q8_0_rows_kernel_t hot;              // 16 columns
+};
+
+template <int ROWS>
+constexpr q8_0_rows_kernels q8_0_kernels_for() {
+    return { { q8_0_cold_kernel<ROWS, 1>(), q8_0_cold_kernel<ROWS, 2>(), q8_0_cold_kernel<ROWS, 3>(), q8_0_cold_kernel<ROWS, 4>() },
+             tinygemm_kernel_q8_0_rows<ROWS, 1, false> };
+}
+
+constexpr q8_0_rows_kernels q8_0_kernels[kQ8RowsMax] = {
+    q8_0_kernels_for<1>(), q8_0_kernels_for<2>(), q8_0_kernels_for<3>(), q8_0_kernels_for<4>(),
+    q8_0_kernels_for<5>(), q8_0_kernels_for<6>(), q8_0_kernels_for<7>(), q8_0_kernels_for<8>(),
+    q8_0_kernels_for<9>(), q8_0_kernels_for<10>(), q8_0_kernels_for<11>(), q8_0_kernels_for<12>(),
 };
 
 // GGML_AMX_Q8_ROWS=0: tiles for several rows and the 64-column split for one row, as upstream
@@ -2423,14 +2461,18 @@ static void ggml_backend_amx_mul_mat_q8_0_rows(const ggml_compute_params * param
         for (int64_t g0 = 0; g0 < MG; g0 += MGB) {
             const int64_t ng = std::min(MGB, MG - g0);
             const int64_t last = std::min(end, first + ng * NT);
-            for (int64_t unit = std::max(begin, first); unit < last; ++unit) {
+            for (int64_t unit = std::max(begin, first); unit < last; ) {
                 const int64_t n = (unit - first) / ng;
                 const int64_t g = g0 + (unit - first) % ng;
                 const int64_t m0 = g * M / MG;
                 const int64_t m1 = (g + 1) * M / MG;
                 const int64_t row = (batch * M + m0) * KB;
-                q8_0_rows_kernels[m1 - m0 - 1](KB, A + row, R + row, B + n * tile_col_size,
-                    (float *) (C + m0 * dst->nb[1]) + n * TILE_N, ldc);
+                // the first group brings the columns into the cache for the others; a single group takes more at once
+                const auto & kernels = q8_0_kernels[m1 - m0 - 1];
+                const int64_t cols = ng > 1 ? 1 : std::min<int64_t>(q8_0_cols_max(m1 - m0), last - unit);
+                const auto kernel = g == g0 ? kernels.cold[cols - 1] : kernels.hot;
+                kernel(KB, A + row, R + row, B + n * tile_col_size, (float *) (C + m0 * dst->nb[1]) + n * TILE_N, ldc);
+                unit += cols;
             }
             first += ng * NT;
         }
