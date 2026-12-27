@@ -5,12 +5,11 @@
 
 #include <algorithm>
 #include <memory>
+#include <thread>
 #include <type_traits>
 
 #if defined(GGML_USE_OPENMP)
 #include <omp.h>
-#else
-#include <thread>
 #endif
 
 #define TILE_M 16
@@ -63,14 +62,20 @@ inline void parallel_for(int n, const func_t & f) {
         return;
     }
 #if defined(GGML_USE_OPENMP)
-    #pragma omp parallel
-    {
-        int nth = omp_get_num_threads();
-        int ith = omp_get_thread_num();
-        int tbegin, tend;
-        balance211(n, nth, ith, tbegin, tend);
-        f(tbegin, tend);
-    }
+    // fork patch: run the team from a short-lived thread. libgomp keeps the team of a thread until that thread exits and
+    // counts it as busy: weights packed on the loading thread and graphs computed on another one make two teams, and
+    // once both together exceed the CPUs, every ggml_barrier sleeps in the kernel instead of spinning.
+    const int max_threads = omp_get_max_threads();
+    std::thread([&] {
+        #pragma omp parallel num_threads(max_threads)
+        {
+            int nth = omp_get_num_threads();
+            int ith = omp_get_thread_num();
+            int tbegin, tend;
+            balance211(n, nth, ith, tbegin, tend);
+            f(tbegin, tend);
+        }
+    }).join();
 #else
     int nth = std::thread::hardware_concurrency();
     if (nth <= 1) {
