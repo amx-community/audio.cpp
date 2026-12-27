@@ -220,7 +220,7 @@ namespace {
 // exact chunk length, so the framework's tail slices commit only real frames.
 class DecoderStreamGraphState {
 public:
-    explicit DecoderStreamGraphState(Qwen3SpeechDecoderStreamState & state) : state_(state) {}
+    DecoderStreamGraphState(Qwen3SpeechDecoderStreamState & state, ggml_cgraph * graph) : state_(state), graph_(graph) {}
 
     core::TensorValue convolution_input(
         core::ModuleBuildContext & ctx, const void * layer,
@@ -231,7 +231,7 @@ public:
         auto cache = state_.tensor(layer, 0, shape);
         auto context = modules::ConcatModule({2}).build(ctx, cache, input);
         auto next = modules::SliceModule({2, context.shape.dims[2] - history, history}).build(ctx, context);
-        updates_.push_back({cache.tensor, next.tensor});
+        keep(ctx, cache, next);
         return context;
     }
 
@@ -259,7 +259,7 @@ public:
             output = modules::SliceModule({2, 0, emit}).build(ctx, mixed);
             next = modules::SliceModule({2, emit, overlap}).build(ctx, mixed);
         }
-        updates_.push_back({carry.tensor, next.tensor});
+        keep(ctx, carry, next);
         return output;
     }
 
@@ -272,25 +272,33 @@ public:
         auto value_cache = state_.tensor(layer, 1, shape);
         auto result = modules::StreamingFrameAttentionCacheModule({window}).build(
             ctx, key_cache, value_cache, key, value);
-        updates_.push_back({key_cache.tensor, result.next_key_cache.tensor});
-        updates_.push_back({value_cache.tensor, result.next_value_cache.tensor});
+        keep(ctx, key_cache, result.next_key_cache);
+        keep(ctx, value_cache, result.next_value_cache);
         return {result.key_context, result.value_context};
     }
 
-    void expand(core::ModuleBuildContext & ctx, ggml_cgraph * graph) {
-        // Read every old state before any writes. The waveform is expanded first.
-        for (const auto & update : updates_) ggml_build_forward_expand(graph, update.next);
+    // Call after the waveform is in the graph: every old state is read before any of these writes.
+    void commit(core::ModuleBuildContext & ctx) {
         for (const auto & update : updates_) {
-            ggml_build_forward_expand(graph, ggml_cpy(ctx.ggml, update.next, update.cache));
+            ggml_build_forward_expand(graph_, ggml_cpy(ctx.ggml, update.next, update.cache));
         }
     }
 
 private:
+    // Copy the new state out where it is produced. A view held until commit() would keep the full-length tensor it
+    // was cut from, one per convolution, allocated to the end of the graph.
+    void keep(core::ModuleBuildContext & ctx, const core::TensorValue & cache, const core::TensorValue & next) {
+        auto * copy = ggml_cont(ctx.ggml, next.tensor);
+        ggml_build_forward_expand(graph_, copy);
+        updates_.push_back({cache.tensor, copy});
+    }
+
     struct Update {
         ggml_tensor * cache;
         ggml_tensor * next;
     };
     Qwen3SpeechDecoderStreamState & state_;
+    ggml_cgraph * graph_ = nullptr;
     std::vector<Update> updates_;
 };
 
@@ -903,7 +911,7 @@ public:
 
         auto & build_ctx = plan_.build_context();
         if (stream_state_ != nullptr) {
-            stream_ = std::make_unique<DecoderStreamGraphState>(*stream_state_);
+            stream_ = std::make_unique<DecoderStreamGraphState>(*stream_state_, plan_.graph());
         }
         const int64_t context_frames = code_frames_ + (stream_state_ != nullptr ? config.sliding_window : 0);
         codes_ = ggml_new_tensor_3d(build_ctx.ggml, GGML_TYPE_I32, code_frames_, config.num_quantizers, 1);
@@ -970,7 +978,7 @@ public:
         ggml_set_output(output_);
         ggml_build_forward_expand(plan_.graph(), output_);
         if (stream_ != nullptr) {
-            stream_->expand(build_ctx, plan_.graph());
+            stream_->commit(build_ctx);
             stream_state_->allocate(execution_context.backend());
         }
         constants.finish_graph();
