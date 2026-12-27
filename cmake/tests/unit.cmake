@@ -583,6 +583,9 @@ endif()
 # conv1d_direct: the direct Conv1d / ConvTranspose1d custom op against the ggml im2col path
 add_engine_test(conv1d_direct_test tests/unittests/test_conv1d_direct.cpp)
 
+# amx_mul_mat: MUL_MAT with Q8_0 weights in ggml's AMX buffer against a scalar reference
+add_engine_test(amx_mul_mat_test tests/unittests/test_amx_mul_mat.cpp)
+
 # hift_vocoder: the vocoder's conv1d_direct path against its ggml_conv_1d graphs (generated weights)
 add_engine_test(hift_vocoder_direct_test tests/unittests/test_hift_vocoder_direct.cpp)
 
