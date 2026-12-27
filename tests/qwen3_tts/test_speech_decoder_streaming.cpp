@@ -13,8 +13,15 @@
 
 namespace {
 
+double energy(const std::vector<float> & samples) {
+    double sum = 0.0;
+    for (const float value : samples) sum += static_cast<double>(value) * value;
+    return sum;
+}
+
 // decode_after_reference() against decode() of the joined codes, over reference and utterance lengths on both sides of
-// the 300-frame chunk boundary.
+// the 300-frame chunk boundary. The relative error is against the level of the whole joined decode, not of the compared
+// frames alone: one or two of them may be nearly silent.
 void check_reference_state(
     engine::codecs::Qwen3SpeechTokenizerDecoderRuntime & decoder,
     int64_t code_groups, int64_t vocabulary, double max_tolerance, double relative_tolerance, bool quick) {
@@ -48,15 +55,15 @@ void check_reference_state(
             const auto audio = decoder.decode_after_reference(*state, codes).samples;
             const size_t skip = static_cast<size_t>(reference_frames * decoder.kSamplesPerFrame);
             if (audio.size() != expected.size() - skip) throw std::runtime_error("primed decoder output length differs");
-            double squared = 0.0, expected_squared = 0.0, maximum = 0.0;
+            double squared = 0.0, maximum = 0.0;
             for (size_t i = 0; i < audio.size(); ++i) {
                 if (!std::isfinite(audio[i])) throw std::runtime_error("nonfinite primed audio");
                 const double error = static_cast<double>(audio[i]) - expected[i + skip];
                 maximum = std::max(maximum, std::abs(error));
                 squared += error * error;
-                expected_squared += static_cast<double>(expected[i + skip]) * expected[i + skip];
             }
-            const double relative = std::sqrt(squared / expected_squared);
+            const double level = energy(expected) / static_cast<double>(expected.size());
+            const double relative = std::sqrt(squared / static_cast<double>(audio.size()) / level);
             std::cout << "reference=" << reference_frames << " frames=" << frames
                       << " max_abs=" << maximum << " relative_rmse=" << relative << std::endl;
             if (!std::isfinite(relative) || maximum > max_tolerance || relative > relative_tolerance) {
@@ -101,6 +108,69 @@ void check_reference_state(
     }
 }
 
+// The decoder under test runs its convolutions through conv1d_direct, on the F32 kernels or on AMX-BF16 tiles: decode()
+// against the ggml graphs, from one frame (shorter than the history of a dilated convolution) to two chunks, then the
+// stateful graphs of both cut in the same places. The error is relative to the level of the longest decode, since the first
+// frame is nearly silent.
+void check_direct(
+    const engine::models::qwen3_tts::Qwen3TTSAssets & assets, engine::core::ExecutionContext & execution,
+    const engine::codecs::Qwen3SpeechCodes & codes, engine::codecs::Qwen3SpeechTokenizerDecoderRuntime & direct,
+    engine::assets::TensorStorageType storage, engine::assets::TensorStorageType conv_storage, double tolerance) {
+    constexpr size_t arena = 64 * 1024 * 1024;
+    const engine::codecs::Qwen3SpeechTokenizerDecoderRuntime graph(
+        assets.speech_tokenizer_weights,
+        engine::codecs::parse_qwen3_audio_tokenizer_decoder_config(assets.resources.parse_json("speech_tokenizer_config")),
+        execution, arena, arena, storage, conv_storage, false, true);
+    double level = 0.0;
+    const auto compare = [&](const std::string & label, const std::vector<float> & expected, const std::vector<float> & audio) {
+        if (audio.size() != expected.size()) throw std::runtime_error("conv1d_direct decoder output length differs");
+        double noise = 0.0;
+        for (size_t i = 0; i < audio.size(); ++i) {
+            if (!std::isfinite(audio[i])) throw std::runtime_error("nonfinite conv1d_direct audio");
+            noise += (static_cast<double>(audio[i]) - expected[i]) * (static_cast<double>(audio[i]) - expected[i]);
+        }
+        if (level == 0.0) level = energy(expected) / static_cast<double>(expected.size());
+        const double relative = std::sqrt(noise / static_cast<double>(audio.size()) / level);
+        std::cout << "conv1d_direct " << label << " relative_rmse=" << relative << " (" << -20.0 * std::log10(relative)
+                  << " dB)" << std::endl;
+        if (!(relative <= tolerance)) throw std::runtime_error("conv1d_direct decoder differs from the ggml graphs");
+    };
+    for (const int64_t frames : {int64_t{330}, codes.frames, int64_t{13}, int64_t{2}, int64_t{1}}) {
+        auto part = codes;
+        part.frames = frames;
+        part.codes.clear();
+        for (int64_t i = 0; i < frames * codes.code_groups; ++i) {
+            part.codes.push_back(codes.codes[static_cast<size_t>(i) % codes.codes.size()]);
+        }
+        compare("frames=" + std::to_string(frames), graph.decode(part).samples, direct.decode(part).samples);
+    }
+    // The stateful graphs of both, cut in the same places, so that only the convolutions and their history differ.
+    const auto slice = [&](int64_t begin, int64_t frames) {
+        auto part = codes;
+        part.frames = frames;
+        part.codes.assign(codes.codes.begin() + begin * codes.code_groups, codes.codes.begin() + (begin + frames) * codes.code_groups);
+        return part;
+    };
+    const auto stream = [&](const engine::codecs::Qwen3SpeechTokenizerDecoderRuntime & decoder, int64_t cap) {
+        decoder.reset_stream();
+        std::vector<float> output;
+        for (int64_t offset = 0; offset < codes.frames; offset += cap) {
+            const int64_t context = std::min(offset, decoder.kLeftContextFrames);
+            const auto audio = decoder.decode_stream_chunk(
+                slice(offset - context, context + std::min(cap, codes.frames - offset)), context, cap);
+            output.insert(output.end(), audio.samples.begin(), audio.samples.end());
+        }
+        return output;
+    };
+    for (const int64_t cap : {1, 12}) compare("stateful chunks of " + std::to_string(cap), stream(graph, cap), stream(direct, cap));
+    const auto primed = [&](const engine::codecs::Qwen3SpeechTokenizerDecoderRuntime & decoder) {
+        return decoder.decode_after_reference(*decoder.prime_reference(slice(0, 23)), slice(23, codes.frames - 23)).samples;
+    };
+    compare("after a reference of 23 frames", primed(graph), primed(direct));
+    direct.reset_stream();
+    direct.release_runtime_graphs();
+}
+
 }  // namespace
 
 // Integration test with real decoder weights and identical input codes. Request
@@ -110,7 +180,8 @@ int main(int argc, char ** argv) {
     const auto started = std::chrono::steady_clock::now();
     try {
         std::string model, text;
-        bool native = false, quick = false, reference_only = false;
+        bool native = false, quick = false, reference_only = false, amx = false;
+        auto direct = engine::modules::conv1d_direct::Policy::Off;
         auto conv_storage = engine::assets::TensorStorageType::F32;
         engine::core::BackendConfig backend;
         backend.threads = 8;
@@ -121,6 +192,8 @@ int main(int argc, char ** argv) {
             else if (arg == "--text" && i + 1 < argc) text = argv[++i];
             else if (arg == "--native") native = true;
             else if (arg == "--quick") quick = true;
+            else if (arg == "--conv1d-direct" && i + 1 < argc) direct = engine::modules::conv1d_direct::parse_policy(argv[++i]);
+            else if (arg == "--amx") amx = true;
             else if (arg == "--reference-only") reference_only = true;
             else if (arg == "--threads" && i + 1 < argc) backend.threads = std::stoi(argv[++i]);
             else if (arg == "--conv-type" && i + 1 < argc) {
@@ -179,16 +252,40 @@ int main(int argc, char ** argv) {
             codes = step->generate(prompt_builder.build_prefill(request), request.generation).generated_codes;
             if (codes.frames <= 23) throw std::runtime_error("test text generated too few speech frames");
         }
+        const bool amx_requested = amx;
         engine::codecs::Qwen3SpeechTokenizerDecoderRuntime decoder(
             assets->speech_tokenizer_weights,
             engine::codecs::parse_qwen3_audio_tokenizer_decoder_config(assets->resources.parse_json("speech_tokenizer_config")),
-            execution, arena, arena, storage, conv_storage, false, true);
-        // Batch geometry changes floating point reduction order;
-        // this bound catches state/reset/padding errors, not ULP drift.
-        const double tolerance = backend.type == engine::core::BackendType::Cpu && !native && conv_storage == engine::assets::TensorStorageType::F32 ? 1.0e-4 : 0.02;
-        // Q8_0 linears quantize activations and turn a last-bit difference into a much larger one: decode() of 299
-        // and of 300 frames of the same codes differ by 0.026 relative RMSE and 0.27 peak over their common part.
-        check_reference_state(decoder, codes.code_groups, vocabulary, native ? 0.5 : tolerance, native ? 0.05 : tolerance, quick);
+            execution, arena, arena, storage, conv_storage, false, true, direct, amx);
+        if (amx && !decoder.amx_convolutions()) {
+            std::cout << "AMX-BF16 tiles not available or switched off: --amx checks the ggml graphs, with their bounds\n";
+            amx = false;
+        }
+        // Decoding the same codes in other pieces changes the order of the sums. The bounds must pass that and catch an
+        // error of the state. The largest errors measured on the 1.7B Base, CustomVoice and VoiceDesign weights (peak,
+        // relative), and the bounds of about twice as much:
+        //   F32 linears, ggml graphs or --conv1d-direct    2.1e-5, 3.3e-6
+        //   --amx            0.034, 0.0038   the last bit in front of a convolution flips BF16 roundings, 24 in a row
+        //   --native         0.26, 0.041     Q8_0 linears quantize activations and enlarge the last bit; the convolutions
+        //   --native --amx   0.28, 0.039     hardly matter: decode() of 299 and of 300 frames of the same codes differ by
+        //                                    0.27, 0.026 over their common part
+        // Broken on purpose, the state gives 0.22, 0.26 or more at the first length checked: history shifted by a frame,
+        // history of the upsamplers lost, history without its SnakeBeta. The history of a single convolution is smaller
+        // than that. --conv1d-direct auto is the mode that checks it (its 1e-4 catches the last upsampler alone, 0.0012);
+        // --amx and --amx --native are smoke modes of the tiles: BF16 rounding, 0.005 to 0.008, hides that upsampler from
+        // them, and with --native the bounds here let the last dilation-9 convolution through too. check_direct() catches
+        // that one on the tiles, 0.048 in chunks of one frame, because it cuts the ggml graphs in the same places.
+        double tolerance = backend.type == engine::core::BackendType::Cpu && !native && conv_storage == engine::assets::TensorStorageType::F32 ? 1.0e-4 : 0.02;
+        double peak_tolerance = tolerance;
+        // The same frames through the other convolutions: 5.7e-6 with F32 linears on the F32 kernels, 0.0020 with --native,
+        // 0.0082 with --amx.
+        const double direct_tolerance = amx || native ? 0.02 : tolerance;
+        if (amx) tolerance = 0.01, peak_tolerance = 0.07;
+        if (native) tolerance = 0.08, peak_tolerance = 0.5;
+        if (amx_requested || direct != engine::modules::conv1d_direct::Policy::Off) {
+            check_direct(*assets, execution, codes, decoder, storage, conv_storage, direct_tolerance);
+        }
+        check_reference_state(decoder, codes.code_groups, vocabulary, peak_tolerance, tolerance, quick);
         decoder.release_runtime_graphs();
         if (reference_only) {
             std::cout << "qwen3_tts_decoder_streaming_test reference state passed\n";
@@ -251,7 +348,7 @@ int main(int argc, char ** argv) {
                     engine::debug::trace_log_scalar("qwen3_tts.decoder_test.relative_rmse", relative);
                     std::cout << "prefix=" << prefix << " cap=" << cap << " grow=" << grow
                               << " max_abs=" << maximum << " relative_rmse=" << relative << '\n';
-                    if (!std::isfinite(relative) || maximum > tolerance || relative > tolerance) {
+                    if (!std::isfinite(relative) || maximum > peak_tolerance || relative > tolerance) {
                         throw std::runtime_error("stateful decoder differs from offline beyond tolerance");
                     }
                 }

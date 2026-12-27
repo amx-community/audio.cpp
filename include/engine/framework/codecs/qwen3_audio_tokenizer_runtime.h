@@ -3,6 +3,7 @@
 #include "engine/framework/assets/tensor_source.h"
 #include "engine/framework/core/execution_context.h"
 #include "engine/framework/io/json.h"
+#include "engine/framework/modules/optimizations/conv1d_direct.h"
 #include "engine/framework/runtime/session.h"
 
 #include <array>
@@ -120,8 +121,17 @@ public:
         engine::assets::TensorStorageType linear_weight_storage_type,
         engine::assets::TensorStorageType conv_weight_storage_type,
         bool flash_attention,
-        bool stateful_stream = false);
+        bool stateful_stream = false,
+        // The convolutions through conv1d_direct with F32 weights instead of the ggml graphs (audio equal up to rounding);
+        // a CPU kernel, resolved against execution_context's backend.
+        modules::conv1d_direct::Policy conv1d_direct = modules::conv1d_direct::Policy::Off,
+        // Fork patch: where a CPU session has AMX-BF16, the wide convolutions on its tiles (input rounded to BF16) and the
+        // others on the AVX-512 kernel, whatever conv1d_direct says.
+        bool amx_convolutions = false);
     ~Qwen3SpeechTokenizerDecoderRuntime();
+
+    // Fork patch: whether the convolutions run on the AMX-BF16 tiles (requested, not switched off, and the CPU has them).
+    bool amx_convolutions() const noexcept { return amx_convolutions_; }
 
     runtime::AudioBuffer decode(const Qwen3SpeechCodes & codec_codes) const;
     runtime::AudioBuffer decode_stream_chunk(
@@ -158,6 +168,7 @@ private:
     bool flash_attention_ = false;
     std::unique_ptr<core::ConstantTensorCache> constants_;
     bool stateful_stream_ = false;
+    bool amx_convolutions_ = false;
     mutable std::unique_ptr<Qwen3SpeechDecoderStreamState> stream_state_;
     mutable int64_t stream_graph_capacity_ = 0;
     mutable std::map<int64_t, std::unique_ptr<Qwen3SpeechTokenizerDecoderGraph>> stateful_graphs_;

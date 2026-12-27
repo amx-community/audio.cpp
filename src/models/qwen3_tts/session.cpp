@@ -496,7 +496,8 @@ Qwen3TTSSession::Qwen3TTSSession(
             assets_->speech_tokenizer_weights, decoder_config, execution_context(),
             speech_decoder_graph_arena_bytes_, speech_decoder_constant_context_bytes_,
             speech_decoder_weight_storage_type_, conv_weight_storage_type_,
-            attention_mode == Qwen3TTSPerfMode::FlashAttention, perf.stateful_decoder);
+            attention_mode == Qwen3TTSPerfMode::FlashAttention, perf.stateful_decoder,
+            modules::conv1d_direct::Policy::Off, true);
     }
     if (assets_->config.variant == Qwen3TTSVariant::Base &&
         task_.task != runtime::VoiceTaskKind::Tts &&
