@@ -163,6 +163,13 @@ bool stitch_decode_from_options(const runtime::SessionOptions & options) {
     return false;
 }
 
+bool reference_decoder_cache_from_options(const runtime::SessionOptions & options, core::BackendType backend) {
+    if (const auto value = runtime::find_option(options.options, {"qwen3_tts.reference_decoder_cache"})) {
+        return runtime::parse_bool_option(*value, "qwen3_tts.reference_decoder_cache");
+    }
+    return backend == core::BackendType::Cpu;  // fork patch: on by default where it was validated
+}
+
 struct PerfSettings {
     // Unset selects manual prefill with contiguous-K/V flash cached decoding.
     std::optional<core::AttentionPreference> attention = std::nullopt;
@@ -344,6 +351,7 @@ Qwen3TTSSession::Qwen3TTSSession(
       assets_(apply_qwen3_tts_lora(require_assets(std::move(assets)), options.options)),
       mem_saver_(mem_saver_from_options(options)),
       stitch_decode_(stitch_decode_from_options(options)),
+      reference_decoder_cache_(reference_decoder_cache_from_options(options, execution_context().backend_type())),
       text_tokenizer_(assets_),
       talker_(assets_->config.talker),
       voice_prompt_context_(voice_prompt_backend_config(options)),
@@ -445,6 +453,7 @@ Qwen3TTSSession::Qwen3TTSSession(
             key != "qwen3_tts.kv_cache_type" &&
             key != "qwen3_tts.stream_decoder" &&
             key != "qwen3_tts.stitch_decode" &&
+            key != "qwen3_tts.reference_decoder_cache" &&
             key != "qwen3_tts.mem_saver") {
             throw std::runtime_error("unknown Qwen3 TTS session option: " + key);
         }
@@ -474,6 +483,10 @@ Qwen3TTSSession::Qwen3TTSSession(
         if (perf.stateful_decoder) {
             throw std::runtime_error("qwen3_tts.stream_decoder=stateful requires the GGML speech decoder");
         }
+        if (reference_decoder_cache_ && options.options.count("qwen3_tts.reference_decoder_cache") != 0) {
+            throw std::runtime_error("qwen3_tts.reference_decoder_cache requires the GGML speech decoder");
+        }
+        reference_decoder_cache_ = false;
         rknn_decoder_ = std::make_unique<RknnSpeechDecoder>(
             rknn_model_path, rknn_first_path, rknn_window_path,
             decoder_config.num_quantizers, decoder_config.head_dim,
@@ -558,9 +571,9 @@ void Qwen3TTSSession::reset_stream_state() {
 }
 
 runtime::AudioBuffer Qwen3TTSSession::decode_speech(
-    const Qwen3SpeechCodes & codes, const Qwen3SpeechCodes * reference) const {
-    if (reference != nullptr) {
-        const auto & reference_codes = *reference;
+    const Qwen3SpeechCodes & codes, VoicePromptCacheEntry * voice) const {
+    if (voice != nullptr && voice->prompt.reference_codes) {
+        const auto & reference_codes = *voice->prompt.reference_codes;
         const auto & generated_codes = codes;
         if (reference_codes.code_groups != generated_codes.code_groups) {
             throw std::runtime_error("Qwen3 speech decoder reference/generated code group mismatch");
@@ -570,6 +583,15 @@ runtime::AudioBuffer Qwen3TTSSession::decode_speech(
         }
         if (reference_codes.frames > std::numeric_limits<int64_t>::max() - generated_codes.frames) {
             throw std::runtime_error("Qwen3 speech decoder combined frame count is too large");
+        }
+        // Without prompt slots the state would be made anew for every request, which costs more than the joint decode.
+        if (reference_decoder_cache_ && voice_prompt_cache_.capacity() > 0 && generated_codes.frames > 0 &&
+            speech_decoder_->can_prime_reference(reference_codes.frames)) {
+            const bool hit = voice->decoder_state != nullptr &&
+                speech_decoder_->matches_reference(*voice->decoder_state, reference_codes);
+            debug::trace_log_scalar("qwen3_tts.reference_decoder_cache.hit", hit ? 1 : 0);
+            if (!hit) voice->decoder_state = speech_decoder_->prime_reference(reference_codes);
+            return speech_decoder_->decode_after_reference(*voice->decoder_state, generated_codes);
         }
         Qwen3SpeechCodes combined;
         combined.frames = reference_codes.frames + generated_codes.frames;
@@ -611,7 +633,7 @@ runtime::AudioBuffer Qwen3TTSSession::decode_speech(
 runtime::AudioBuffer Qwen3TTSSession::generate_audio(
     const Qwen3TalkerPrefill & prefill,
     const Qwen3TTSGenerationOptions & options,
-    const Qwen3SpeechCodes * reference_codes,
+    VoicePromptCacheEntry * voice,
     int64_t stream_frames,
     runtime::StreamingAudioChunkPolicy stream_policy,
     double & talker_ms,
@@ -621,11 +643,12 @@ runtime::AudioBuffer Qwen3TTSSession::generate_audio(
         const auto codes = talker_step_->generate(prefill, options, options.repetition_penalty);
         talker_ms += engine::debug::elapsed_ms(talker_start);
         const auto decoder_start = Clock::now();
-        auto audio = decode_speech(codes.generated_codes, reference_codes);
+        auto audio = decode_speech(codes.generated_codes, voice);
         decoder_ms += engine::debug::elapsed_ms(decoder_start);
         return audio;
     }
 
+    const bool has_reference = voice != nullptr && voice->prompt.reference_codes;
     runtime::StreamingAudioConfig config;
     config.policy = stream_policy;
     config.frames_per_chunk = static_cast<size_t>(stream_frames);
@@ -651,7 +674,7 @@ runtime::AudioBuffer Qwen3TTSSession::generate_audio(
                 codes.frames - window.left_frames, codes.code_groups, false);
             debug::timing_log_scalar("qwen3_tts.speech_decoder.rknn.chunk_ms", engine::debug::elapsed_ms(begin));
             return runtime::AudioBuffer{codecs::Qwen3SpeechTokenizerDecoderRuntime::kSampleRate, 1, std::move(samples)};
-        }, stream_event_sink(), reference_codes ? reference_codes->codes : std::vector<int32_t>{},
+        }, stream_event_sink(), has_reference ? voice->prompt.reference_codes->codes : std::vector<int32_t>{},
         // Stateful decoders carry history in a cache instead of a left
         // context window: the controller resets it per utterance and drains the
         // sub-group tail once at the end. No-ops on the windowed GGML path.
@@ -792,14 +815,14 @@ runtime::TaskResult Qwen3TTSSession::synthesize(const runtime::TaskRequest & req
     double decoder_ms = 0.0;
     runtime::AudioBuffer merged_audio;
     Qwen3SpeechCodes codes;
-    std::optional<Qwen3SpeechCodes> reference_codes;
+    VoicePromptCacheEntry * stitch_voice = nullptr;
     for (const auto & chunk_request : chunk_requests) {
         const Qwen3TTSRequest qwen_request = make_request(chunk_request);
         const auto prompt_start = Clock::now();
-        const auto & voice_prompt = resolve_voice_prompt(*qwen_request.voice_clone, prompt_builder);
+        auto & voice = resolve_voice_prompt(*qwen_request.voice_clone, prompt_builder);
         prompt_ms += engine::debug::elapsed_ms(prompt_start, Clock::now());
         const auto prefill_start = Clock::now();
-        const auto prefill = prompt_builder.build_prefill(qwen_request, voice_prompt);
+        const auto prefill = prompt_builder.build_prefill(qwen_request, voice.prompt);
         prefill_ms += engine::debug::elapsed_ms(prefill_start, Clock::now());
         if (stitch_decode_ && stream_frames == 0) {
             const auto talker_start = Clock::now();
@@ -807,13 +830,11 @@ runtime::TaskResult Qwen3TTSSession::synthesize(const runtime::TaskRequest & req
                 prefill, qwen_request.generation, qwen_request.generation.repetition_penalty);
             talker_ms += engine::debug::elapsed_ms(talker_start);
             append_speech_codes(codes, generated.generated_codes);
-            if (!reference_codes && voice_prompt.reference_codes) {
-                reference_codes = *voice_prompt.reference_codes;
-            }
+            // Every chunk carries the request's voice, so the entry resolved last is the one for the whole utterance.
+            stitch_voice = &voice;
         } else {
             runtime::append_audio_buffer(merged_audio, generate_audio(
-                prefill, qwen_request.generation,
-                voice_prompt.reference_codes ? &*voice_prompt.reference_codes : nullptr,
+                prefill, qwen_request.generation, &voice,
                 stream_frames, stream_policy, talker_ms, decoder_ms));
         }
     }
@@ -822,7 +843,7 @@ runtime::TaskResult Qwen3TTSSession::synthesize(const runtime::TaskRequest & req
         // whole utterance instead of once per text chunk, and the stateful vocoder cache runs
         // continuously across the chunk boundaries.
         const auto decoder_start = Clock::now();
-        merged_audio = decode_speech(codes, reference_codes ? &*reference_codes : nullptr);
+        merged_audio = decode_speech(codes, stitch_voice);
         decoder_ms += engine::debug::elapsed_ms(decoder_start);
     }
     release_talker_cached_step_graph.release();
@@ -836,7 +857,7 @@ runtime::TaskResult Qwen3TTSSession::synthesize(const runtime::TaskRequest & req
     return result;
 }
 
-const Qwen3VoiceClonePrompt & Qwen3TTSSession::resolve_voice_prompt(
+Qwen3TTSSession::VoicePromptCacheEntry & Qwen3TTSSession::resolve_voice_prompt(
     const Qwen3VoiceCloneInput & input,
     const Qwen3TTSVoiceClonePromptBuilder & prompt_builder) {
     const uint64_t sample_count = static_cast<uint64_t>(input.reference_audio.samples.size());
@@ -853,7 +874,7 @@ const Qwen3VoiceClonePrompt & Qwen3TTSSession::resolve_voice_prompt(
         debug::trace_log_scalar("qwen3_tts.voice_prompt_cache.slots", static_cast<int64_t>(voice_prompt_cache_.capacity()));
         debug::trace_log_scalar("qwen3_tts.voice_prompt_cache.entries", static_cast<int64_t>(voice_prompt_cache_.size()));
         debug::trace_log_scalar("qwen3_tts.voice_prompt_cache.evicted", 0);
-        return cached->prompt;
+        return *cached;
     }
 
     VoicePromptCacheEntry entry;
@@ -864,7 +885,7 @@ const Qwen3VoiceClonePrompt & Qwen3TTSSession::resolve_voice_prompt(
         debug::trace_log_scalar("qwen3_tts.voice_prompt_cache.slots", 0);
         debug::trace_log_scalar("qwen3_tts.voice_prompt_cache.entries", 0);
         debug::trace_log_scalar("qwen3_tts.voice_prompt_cache.evicted", 0);
-        return uncached_voice_prompt_->prompt;
+        return *uncached_voice_prompt_;
     }
     const bool will_evict = voice_prompt_cache_.size() >= voice_prompt_cache_.capacity();
     voice_prompt_cache_.put(std::move(key), std::move(entry));
@@ -883,7 +904,7 @@ const Qwen3VoiceClonePrompt & Qwen3TTSSession::resolve_voice_prompt(
     debug::trace_log_scalar("qwen3_tts.voice_prompt_cache.slots", static_cast<int64_t>(voice_prompt_cache_.capacity()));
     debug::trace_log_scalar("qwen3_tts.voice_prompt_cache.entries", static_cast<int64_t>(voice_prompt_cache_.size()));
     debug::trace_log_scalar("qwen3_tts.voice_prompt_cache.evicted", will_evict ? 1 : 0);
-    return cached->prompt;
+    return *cached;
 }
 
 Qwen3TTSRequest Qwen3TTSSession::make_request(const runtime::TaskRequest & request) const {

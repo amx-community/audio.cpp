@@ -55,21 +55,23 @@ private:
 
     struct VoicePromptCacheEntry {
         Qwen3VoiceClonePrompt prompt;
+        // Decoder history after prompt.reference_codes, made on the first decode that uses it.
+        std::shared_ptr<const codecs::Qwen3SpeechDecoderReferenceState> decoder_state;
     };
 
     Qwen3TTSRequest make_request(const runtime::TaskRequest & request) const;
     runtime::TaskResult synthesize(const runtime::TaskRequest & request, bool streaming);
     runtime::AudioBuffer decode_speech(const Qwen3SpeechCodes & codes,
-        const Qwen3SpeechCodes * reference_codes = nullptr) const;
+        VoicePromptCacheEntry * voice = nullptr) const;
     runtime::AudioBuffer generate_audio(
         const Qwen3TalkerPrefill & prefill,
         const Qwen3TTSGenerationOptions & options,
-        const Qwen3SpeechCodes * reference_codes,
+        VoicePromptCacheEntry * voice,
         int64_t stream_frames,
         runtime::StreamingAudioChunkPolicy stream_policy,
         double & talker_ms,
         double & decoder_ms);
-    const Qwen3VoiceClonePrompt & resolve_voice_prompt(
+    VoicePromptCacheEntry & resolve_voice_prompt(
         const Qwen3VoiceCloneInput & input,
         const Qwen3TTSVoiceClonePromptBuilder & prompt_builder);
 
@@ -94,6 +96,8 @@ private:
     bool mem_saver_ = false;
     // Voice the concatenated codes of all text chunks in one decode pass; false voices each chunk.
     bool stitch_decode_ = false;
+    // Offline cloning: keep the decoder state after the reference instead of decoding the reference on every request.
+    bool reference_decoder_cache_ = false;
     Qwen3TextTokenizer text_tokenizer_;
     Qwen3Talker talker_;
     std::shared_ptr<const Qwen3TalkerWeightsRuntime> talker_weights_;

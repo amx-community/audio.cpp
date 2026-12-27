@@ -233,6 +233,12 @@
         "default": false
       },
       {
+        "name": "reference_decoder_cache",
+        "type": "bool",
+        "description": "Offline voice cloning: decode the voice reference once per cached voice prompt and keep the speech decoder's convolution and attention state after it, instead of decoding the reference codes again with every utterance and trimming them off; default true on the CPU backend (fork), false elsewhere. Applies to references shorter than 300 codec frames (24 s). Same audio length; samples differ only by floating point summation order. Needs the GGML speech decoder and voice_prompt_cache_slots > 0 to pay off.",
+        "required": false
+      },
+      {
         "name": "attention",
         "type": "enum",
         "description": "Attention preference; default mixed uses manual prefill and contiguous-K/V flash cached decoding in the talker and code predictor, with eager speech tokenization. auto uses the shared backend policy; eager disables flash; flash uses flash with K/V views. Explicit values override perf_mode.",
