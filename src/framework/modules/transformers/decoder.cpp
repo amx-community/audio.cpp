@@ -285,6 +285,15 @@ void apply_batched_static_rope(
     if (q.shape.dims[1] != 1 || positions.shape.rank != 1 || positions.shape.dims[0] != q.shape.dims[0]) {
         throw std::runtime_error("Qwen decoder batched static-cache RoPE positions must be [1] or [batch]");
     }
+    if (ctx.backend_type == core::BackendType::Cpu) {
+        // One position per lane: the lanes go through a single RoPE as if they were the steps of one sequence. Same values;
+        // checked on the CPU backend only, so the others keep a RoPE per lane.
+        const auto lane_positions = core::reshape_tensor(
+            ctx, positions, core::TensorShape::from_dims({q.shape.dims[0], 1}));
+        q = RoPEModule(rope).build_batched(ctx, q, lane_positions, rope_factors);
+        k = RoPEModule(rope).build_batched(ctx, k, lane_positions, rope_factors);
+        return;
+    }
     std::vector<core::TensorValue> q_rows;
     std::vector<core::TensorValue> k_rows;
     q_rows.reserve(static_cast<size_t>(q.shape.dims[0]));

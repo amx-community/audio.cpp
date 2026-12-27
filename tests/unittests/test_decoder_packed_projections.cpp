@@ -1,14 +1,18 @@
 #include "engine/framework/core/backend.h"
 #include "engine/framework/debug/profiler.h"
+#include "engine/framework/modules/positional_modules.h"
+#include "engine/framework/modules/structural_modules.h"
 #include "engine/framework/modules/transformers/causal_decoder.h"
 #include "engine/framework/modules/transformers/decoder.h"
 #include "engine/framework/modules/optimizations/fast_kv_modules.h"
 #include "engine/framework/modules/optimizations/fast_projection_modules.h"
 
 #include <cmath>
+#include <cstring>
 #include <initializer_list>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -159,6 +163,8 @@ LayerResult run_layer(bool packed,
         }
         ggml_build_forward_expand(graph, outputs.output.tensor);
         if (batched_decode) {
+            // On the CPU one RoPE for Q and one for K, whatever the number of lanes; one per lane elsewhere.
+            const bool shared_rope = backend_type == engine::core::BackendType::Cpu;
             int rope_nodes = 0;
             int copied_positions = 0;
             for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
@@ -170,12 +176,12 @@ LayerResult run_layer(bool packed,
                 if (node->src[1]->op == GGML_OP_CONT) {
                     ++copied_positions;
                 }
-                if (backend_type == engine::core::BackendType::Vulkan && node->src[1]->view_offs != 0) {
-                    throw std::runtime_error("Vulkan batched RoPE retains an offset position view");
+                if ((shared_rope || backend_type == engine::core::BackendType::Vulkan) && node->src[1]->view_offs != 0) {
+                    throw std::runtime_error("batched RoPE retains an offset position view");
                 }
             }
             const int expected_copies = backend_type == engine::core::BackendType::Vulkan ? 2 : 0;
-            if (rope_nodes != 4 || copied_positions != expected_copies) {
+            if (rope_nodes != (shared_rope ? 2 : 4) || copied_positions != expected_copies) {
                 throw std::runtime_error("Unexpected batched RoPE position layout");
             }
         }
@@ -275,6 +281,67 @@ void test_suffix_causal_mask() {
             if ((expected[i] && actual != 0.0F) || (!expected[i] && !std::isinf(actual))) {
                 throw std::runtime_error("suffix causal mask visibility mismatch");
             }
+        }
+    }
+}
+
+// The lanes of a batched step share one RoPE; every lane must keep the values it has alone, to the bit.
+void test_batched_rope_matches_single_lanes(int64_t lanes, bool frequency_factors) {
+    constexpr int64_t heads = 3;
+    constexpr int64_t head_dim = 32;
+    const auto free_backend = [](ggml_backend_t backend) { ggml_backend_free(backend); };
+    const auto free_buffer = [](ggml_backend_buffer_t buffer) { ggml_backend_buffer_free(buffer); };
+    std::unique_ptr<ggml_backend, decltype(free_backend)> backend(
+        engine::core::init_backend({engine::core::BackendType::Cpu, 0, 4}), free_backend);
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> ggml(ggml_init({kGraphBytes, nullptr, true}), ggml_free);
+    engine::core::ModuleBuildContext ctx{ggml.get(), "batched_rope_test", engine::core::BackendType::Cpu};
+    const auto shape = engine::core::TensorShape::from_dims({lanes, 1, heads, head_dim});
+    const auto input = engine::core::make_tensor(ctx, GGML_TYPE_F32, shape);
+    const auto positions = engine::core::make_tensor(ctx, GGML_TYPE_I32, engine::core::TensorShape::from_dims({lanes}));
+    const auto factors = engine::core::make_tensor(
+        ctx, GGML_TYPE_F32, engine::core::TensorShape::from_dims({head_dim / 2}));
+    const auto * factors_input = frequency_factors ? &factors : nullptr;
+    engine::modules::RoPEConfig config;
+    config.dimensions = head_dim;
+    config.theta = 1000000.0F;
+    const engine::modules::RoPEModule rope(config);
+
+    ggml_cgraph * graph = ggml_new_graph_custom(ggml.get(), kGraphNodes, false);
+    const auto batched = rope.build_batched(ctx, input,
+        engine::core::reshape_tensor(ctx, positions, engine::core::TensorShape::from_dims({lanes, 1})), factors_input);
+    ggml_build_forward_expand(graph, batched.tensor);
+    std::vector<engine::core::TensorValue> alone;
+    for (int64_t lane = 0; lane < lanes; ++lane) {
+        alone.push_back(rope.build(ctx,
+            engine::modules::SliceModule({0, lane, 1}).build(ctx, input),
+            engine::modules::SliceModule({0, lane, 1}).build(ctx, positions), factors_input));
+        ggml_build_forward_expand(graph, alone.back().tensor);
+    }
+    std::unique_ptr<ggml_backend_buffer, decltype(free_buffer)> buffer(
+        ggml_backend_alloc_ctx_tensors(ggml.get(), backend.get()), free_buffer);
+    const size_t row = static_cast<size_t>(heads * head_dim);
+    engine::core::write_tensor_f32(input, patterned(static_cast<size_t>(lanes) * row, 0.3F, 0.7F));
+    std::vector<int32_t> position_values;
+    for (int64_t lane = 0; lane < lanes; ++lane) {
+        position_values.push_back(static_cast<int32_t>((lane * 137 + 5) % 611));
+    }
+    engine::core::write_tensor_i32(positions, position_values);
+    std::vector<float> factor_values;
+    for (int64_t i = 0; i < head_dim / 2; ++i) {
+        factor_values.push_back(1.0F + 0.25F * static_cast<float>(i));
+    }
+    engine::core::write_tensor_f32(factors, factor_values);
+    if (ggml_backend_graph_compute(backend.get(), graph) != GGML_STATUS_SUCCESS) {
+        throw std::runtime_error("batched RoPE test graph failed");
+    }
+    std::vector<float> batched_values;
+    engine::core::read_tensor_f32_into(batched.tensor, batched_values);
+    for (int64_t lane = 0; lane < lanes; ++lane) {
+        std::vector<float> lane_values;
+        engine::core::read_tensor_f32_into(alone[static_cast<size_t>(lane)].tensor, lane_values);
+        if (lane_values.size() != row ||
+            std::memcmp(lane_values.data(), batched_values.data() + static_cast<size_t>(lane) * row, row * sizeof(float)) != 0) {
+            throw std::runtime_error("batched RoPE differs from the lane alone");
         }
     }
 }
@@ -901,6 +968,11 @@ int main(int argc, char ** argv) {
             }
         }
         test_suffix_causal_mask();
+        for (const int64_t lanes : {1, 2, 3, 8, 17}) {
+            for (const bool frequency_factors : {false, true}) {
+                test_batched_rope_matches_single_lanes(lanes, frequency_factors);
+            }
+        }
         for (const auto mode : {engine::modules::FastKVSetRowsMode::Exact,
                                 engine::modules::FastKVSetRowsMode::BackendViewOptimized}) {
             test_f16_kv_set_rows(mode);
