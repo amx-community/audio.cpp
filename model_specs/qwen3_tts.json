@@ -226,6 +226,12 @@
         "default": false
       },
       {
+        "name": "offline_batch_size",
+        "type": "integer",
+        "description": "Sequences generated together by run_batch() (the server's /v1/tasks/batch), 1 to 16: every pass over the talker and code predictor weights serves all of them. Default 1 turns batching off, and /v1/tasks/batch is refused. Above 1 requires the CPU backend with activation_type=f32, kv_cache_type=f32, kv_cache_write=standard and talker_kv_cache_alignment=1.",
+        "default": "1"
+      },
+      {
         "name": "stitch_decode",
         "type": "bool",
         "description": "Voice the concatenated speech codes of all text chunks in one decoder pass instead of voicing each chunk separately; default false. Per-chunk voicing re-voices the voice-clone reference once per chunk and restarts the stateful vocoder cache at every chunk boundary; the stitched pass costs device memory proportional to the utterance.",

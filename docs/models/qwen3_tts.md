@@ -194,6 +194,7 @@ In server configs, put the same keys and values in the model's `session_options`
 | `qwen3_tts.stream_decoder` | `windowed`, `stateful` | `windowed`; `stateful` with `cuda_perf` | GGML streaming decoder. `stateful` carries convolution and attention history and caches graphs for exact chunk lengths. Uses more graph memory and can change audio. |
 | `qwen3_tts.stitch_decode` | bool | `false` | Voice the concatenated speech codes of all text chunks in one decoder pass instead of voicing each chunk separately. Per-chunk voicing voices the voice-clone reference once per chunk and zeroes the stateful vocoder cache at every chunk boundary (measured on RK3588, 300 characters, 22.5 s reference: 7 vocoder runs for 159.9 s against 1 run for 57.5 s); the stitched pass costs device memory proportional to the utterance, since one decode call builds a vocoder graph sized by its frame count. |
 | `qwen3_tts.reference_decoder_cache` | bool | `true` on CPU, else `false` (fork) | Offline voice cloning. The speech decoder normally decodes the reference codes together with every utterance and trims them off. With this option it decodes the reference once per cached voice prompt, keeps the convolution and attention state after it (about 5 MiB of host memory per voice), and decodes only the new codes of later utterances. The first utterance of a voice gains nothing and spends 5 to 8 % more decoder time. Same audio length and chunk boundaries; samples differ by rounding: about 100 dB SNR against the joint decode with F32 linear weights (`speech_decoder_weight_type=f32`), 36 to 49 dB with Q8_0, which amplifies the last bits when it quantizes activations. Applies to references shorter than 300 codec frames (24 s), longer ones are decoded as before; streaming is unchanged; requires the GGML decoder, and has no effect with `voice_prompt_cache_slots=0`. Validated on CPU. |
+| `qwen3_tts.offline_batch_size` | integer 1..16 | `1` | Sequences generated together by `run_batch()`, see [Native Batching](#native-batching). `1` turns batching off. Above 1 requires the CPU backend with `activation_type=f32`, `kv_cache_type=f32`, `kv_cache_write=standard` and `talker_kv_cache_alignment=1`; elsewhere the session is refused. |
 | `qwen3_tts.voice_prompt_cache_slots` | nonnegative integer | `1` | Cached voice-clone prompts; `0` disables prompt caching. |
 | `qwen3_tts.weight_type` | `native`, `f32`, `f16`, `bf16`, `q8_0` | `native` | Talker weight storage fallback. |
 | `qwen3_tts.talker_weight_type` | `native`, `f32`, `f16`, `bf16`, `q8_0` | inherits `weight_type` | Explicit talker weight storage override. |
@@ -243,6 +244,43 @@ fork" has the direct kernels and `reference_decoder_cache`. Decoder time is per 
 | AMD Ryzen 9 5950X (AVX2) | 12 | 106 ms -> 8.5 ms | 2.57 -> 1.32 |
 | Intel Xeon Gold 5412U (AVX-512, AMX off) | 6 | 99 ms -> 8.0 ms | 2.18 -> 1.02 |
 | Intel Xeon Gold 5412U (AVX-512, AMX off) | 12 | 84 ms -> 4.3 ms | 1.59 -> 0.59 |
+
+## Native Batching
+
+With `qwen3_tts.offline_batch_size=N` above 1 offline sessions of all three variants implement
+`IBatchedOfflineVoiceTaskSession::run_batch`, behind the server's
+[`/v1/tasks/batch`](../../app/server/api.md#post-v1tasksbatch). Up to N sequences share every pass over the weights of
+the talker and of the code predictor. On a CPU most of the time of a pass goes
+into reading the weights, so N sequences together take less than one after another.
+
+```bash
+audiocpp_server --backend cpu --threads 8 --family qwen3_tts --task clon \
+  --model models/Qwen3-TTS-12Hz-1.7B-Base --session-option qwen3_tts.offline_batch_size=4
+```
+
+- Requests may differ in text, voice, seed, sampling options and `max_tokens`.
+  Each has its own random stream and gives the audio of `run()` with the same
+  options. Utterances above about 20 seconds can differ in rounding and so in the
+  codes they sample: their K/V cache has 512 rows or more, and there the attention
+  of a single sequence sums in an order that depends on `threads`. With
+  `attention=eager` they depend on the size of that cache, which earlier requests of
+  the session leave larger, with and without lanes.
+- A request is decoded and reported, with its index, as soon as it ends. Its lane
+  takes the next waiting request at the following frame.
+- A request that cannot be served does not stop the others. When they are done,
+  the batch ends with an error that names the failed ones. On the server it is the
+  `error` event after the `task.batch.result` events. The other text chunks of a
+  failed request are not generated further.
+- Requests above `text_chunk_size` are split as in `run()`; the chunks take lanes
+  like requests and are joined in order.
+- The weights and the speech decoder are shared. A lane adds its talker K/V cache,
+  about 0.22 MiB per row (12.5 rows per second of audio) for the 1.7B models. The
+  cache stays for the next batch up to 2560 rows of all lanes together (about
+  560 MiB); a larger one is released when its batch ends.
+- Only the CPU backend batches, with the cache settings listed for
+  `qwen3_tts.offline_batch_size`. With other settings, and with one lane (the default),
+  `run_batch()` is not available and `/v1/tasks/batch` answers 400: send the requests
+  one by one.
 
 ## Rockchip NPU decoder
 

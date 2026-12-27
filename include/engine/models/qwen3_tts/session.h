@@ -14,13 +14,15 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace engine::models::qwen3_tts {
 
-class Qwen3TTSSession final
+class Qwen3TTSSession
     : public runtime::RuntimeSessionBase
     , public runtime::IOfflineVoiceTaskSession
     , public runtime::StreamingTtsSessionBase {
@@ -35,6 +37,11 @@ public:
     runtime::RunMode run_mode() const override;
     void prepare(const runtime::SessionPreparationRequest & request) override;
     runtime::TaskResult run(const runtime::TaskRequest & request) override;
+
+protected:
+    using ResultCallback = runtime::IBatchedOfflineVoiceTaskSession::ResultCallback;
+    // run_batch() of BatchedQwen3TTSSession.
+    void run_requests(const std::vector<runtime::TaskRequest> & requests, const ResultCallback & on_result);
 
 private:
     runtime::TaskResult generate_stream(const runtime::TaskRequest & request) override;
@@ -61,6 +68,11 @@ private:
 
     Qwen3TTSRequest make_request(const runtime::TaskRequest & request) const;
     runtime::TaskResult synthesize(const runtime::TaskRequest & request, bool streaming);
+    // Generates the text chunks of all requests in shared batches. A request is delivered when its last chunk is ready;
+    // one that fails leaves its exception in the returned list, at its index.
+    std::vector<std::exception_ptr> synthesize_batch(
+        const std::vector<runtime::TaskRequest> & requests, const ResultCallback & on_result);
+    Qwen3TalkerPrefill build_prefill(const Qwen3TTSRequest & request, std::shared_ptr<VoicePromptCacheEntry> & voice);
     runtime::AudioBuffer decode_speech(const Qwen3SpeechCodes & codes,
         VoicePromptCacheEntry * voice = nullptr) const;
     runtime::AudioBuffer generate_audio(
@@ -71,7 +83,8 @@ private:
         runtime::StreamingAudioChunkPolicy stream_policy,
         double & talker_ms,
         double & decoder_ms);
-    VoicePromptCacheEntry & resolve_voice_prompt(
+    // The entry stays valid while the caller holds it, also after the cache has dropped it for another voice.
+    std::shared_ptr<VoicePromptCacheEntry> resolve_voice_prompt(
         const Qwen3VoiceCloneInput & input,
         const Qwen3TTSVoiceClonePromptBuilder & prompt_builder);
 
@@ -98,6 +111,8 @@ private:
     bool stitch_decode_ = false;
     // Offline cloning: keep the decoder state after the reference instead of decoding the reference on every request.
     bool reference_decoder_cache_ = false;
+    // Sequences generated together by run_batch(); 1 is no batching.
+    int64_t offline_batch_size_ = 1;
     Qwen3TextTokenizer text_tokenizer_;
     Qwen3Talker talker_;
     std::shared_ptr<const Qwen3TalkerWeightsRuntime> talker_weights_;
@@ -106,9 +121,24 @@ private:
     std::unique_ptr<codecs::Qwen3SpeechTokenizerDecoderRuntime> speech_decoder_;
     std::unique_ptr<codecs::Qwen3SpeechTokenizerEncoderRuntime> speech_encoder_;
     std::unique_ptr<Qwen3TTSEcapaTdnnEncoderRuntime> speaker_encoder_;
-    runtime::CacheSlots<VoicePromptCacheKey, VoicePromptCacheEntry, VoicePromptCacheKeyEqual> voice_prompt_cache_;
-    std::optional<VoicePromptCacheEntry> uncached_voice_prompt_;
+    runtime::CacheSlots<VoicePromptCacheKey, std::shared_ptr<VoicePromptCacheEntry>, VoicePromptCacheKeyEqual> voice_prompt_cache_;
     runtime::StreamingAudioController<int32_t> stream_audio_;
 };
+
+// With offline_batch_size above 1. A session that would only run the requests in turn does not advertise batching to the server.
+class BatchedQwen3TTSSession final
+    : public Qwen3TTSSession
+    , public runtime::IBatchedOfflineVoiceTaskSession {
+public:
+    using Qwen3TTSSession::Qwen3TTSSession;
+    using ResultCallback = runtime::IBatchedOfflineVoiceTaskSession::ResultCallback;
+    std::vector<runtime::TaskResult> run_batch(const std::vector<runtime::TaskRequest> & requests) override;
+    void run_batch(const std::vector<runtime::TaskRequest> & requests, const ResultCallback & on_result) override;
+};
+
+std::unique_ptr<runtime::IVoiceTaskSession> make_qwen3_tts_session(
+    const runtime::TaskSpec & task,
+    const runtime::SessionOptions & options,
+    std::shared_ptr<const Qwen3TTSAssets> assets);
 
 }  // namespace engine::models::qwen3_tts

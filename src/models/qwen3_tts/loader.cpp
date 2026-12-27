@@ -217,7 +217,7 @@ std::unique_ptr<runtime::IVoiceTaskSession> Qwen3TTSLoadedModel::create_task_ses
     if (assets_->config.variant == Qwen3TTSVariant::CustomVoice && task.task != runtime::VoiceTaskKind::Tts) {
         throw std::runtime_error("Qwen3 custom voice model only supports the Tts task");
     }
-    return std::make_unique<Qwen3TTSSession>(task, options, assets_);
+    return make_qwen3_tts_session(task, options, assets_);
 }
 
 std::unique_ptr<Qwen3TTSLoadedModel> load_qwen3_tts_model(const std::filesystem::path & model_path) {
