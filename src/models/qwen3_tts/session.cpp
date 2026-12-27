@@ -27,7 +27,10 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 constexpr int64_t kDefaultTextChunkSize = 8192;
-constexpr int64_t kDefaultBatchLanes = 1;
+// Fork defaults: batching where it works (the CPU backend), and a single offline text cut to pieces that can share the
+// lanes. A client that sends several requests has cut its text itself.
+constexpr int64_t kDefaultBatchLanes = 6;
+constexpr int64_t kDefaultBatchedTextChunkSize = 200;
 constexpr int64_t kMaxBatchLanes = 16;
 
 // Text chunking splits the talker, not the vocoder: with `qwen3_tts.stitch_decode=true` every
@@ -559,6 +562,11 @@ Qwen3TTSSession::Qwen3TTSSession(
         assets_->config.talker.max_position_embeddings,
         assets_->config.max_new_tokens);
     text_chunk_size_ = text_chunk_size_from_options(options);
+    // VoiceDesign designs the voice anew for each chunk, so its texts stay whole.
+    single_text_chunk_size_ = offline_batch_size_ > 1 && assets_->config.variant != Qwen3TTSVariant::VoiceDesign &&
+            options.options.count("qwen3_tts.text_chunk_size") == 0
+        ? kDefaultBatchedTextChunkSize
+        : text_chunk_size_;
     const auto tokenizer_config = assets_->resources.parse_json("speech_tokenizer_config");
     const auto decoder_config = codecs::parse_qwen3_audio_tokenizer_decoder_config(tokenizer_config);
     speech_decoder_code_groups_ = decoder_config.num_quantizers;
@@ -648,7 +656,7 @@ runtime::TaskResult Qwen3TTSSession::run(const runtime::TaskRequest & request) {
     if (task_.mode != runtime::RunMode::Offline) {
         throw std::runtime_error("Qwen3 TTS run requires an offline session");
     }
-    return synthesize(request, false, text_chunk_size_);
+    return synthesize(request, false, single_text_chunk_size_);
 }
 
 void Qwen3TTSSession::run_requests(const std::vector<runtime::TaskRequest> & requests, const ResultCallback & on_result) {

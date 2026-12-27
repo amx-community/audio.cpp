@@ -117,6 +117,8 @@ private:
     int64_t offline_batch_size_ = 1;
     // Where offline requests are split that do not set text_chunk_size themselves.
     int64_t text_chunk_size_ = 0;
+    // The same for run(): shorter by default while batching.
+    int64_t single_text_chunk_size_ = 0;
     Qwen3TextTokenizer text_tokenizer_;
     Qwen3Talker talker_;
     std::shared_ptr<const Qwen3TalkerWeightsRuntime> talker_weights_;

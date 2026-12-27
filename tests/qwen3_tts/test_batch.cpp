@@ -9,6 +9,7 @@
 //     attention=eager, where its bits depend on the size of the cache, which an earlier batch leaves larger; the same
 //     holds for run().
 //   - chunks: run() of one long text gives the same audio with its chunks in lanes and in turn.
+//   - defaults: a single long text is split at 200 characters, VoiceDesign excepted; a request of a batch is not.
 //   - offered: run_batch() exists only with more than one lane, which other backends, types and an aligned K/V cache refuse.
 //   - empty, one: a batch of no request and of one.
 //   - invalid: requests that cannot be served are reported after the others were delivered.
@@ -182,6 +183,8 @@ public:
         }
         return out;
     }
+
+    bool design() const { return design_; }
 
     bool eager() const {
         const auto it = session_options_.find("qwen3_tts.attention");
@@ -409,6 +412,19 @@ int main(int argc, char ** argv) {
                 const std::string suffix = " lanes=" + std::to_string(count);
                 check_batch("batch" + suffix, run_batch(batched, requests), expected);
                 check("chunks" + suffix, same_audio(run_one(offline, requests[8]), expected[8]));
+                if (count == lanes.front()) {
+                    // Longer than 200 characters, shorter than 20 seconds.
+                    std::unordered_map<std::string, std::string> options{{"seed", "27"}, {"max_tokens", "120"}};
+                    const std::string text = requests[1].text_input->text + " " + requests[6].text_input->text + " " + requests[8].text_input->text;
+                    const auto by_default = run_one(offline, runner.request(text, options));
+                    const auto in_batch = run_batch(batched, {runner.request(text, options), requests[0]});
+                    options["text_chunk_size"] = "8192";
+                    const auto whole = run_one(offline, runner.request(text, options));
+                    options["text_chunk_size"] = "200";
+                    const auto split = run_one(offline, runner.request(text, options));
+                    check("defaults" + suffix, !same_audio(whole, split) && same_audio(by_default, runner.design() ? whole : split) &&
+                        same_audio(in_batch.results[0], whole));
+                }
                 if (repeat > 0 && count == lanes.back()) {
                     bool same = true;
                     // The graphs change size from batch to batch, so the peaks of two quarters are compared.

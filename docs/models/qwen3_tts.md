@@ -32,7 +32,7 @@ audiocpp_cli --task tts --family qwen3_tts --model models/Qwen3-TTS-12Hz-1.7B-Ba
 | `--voice-ref` | WAV path | required | Voice clone reference audio. |
 | `--reference-text` | text | required by default | Transcript for reference audio; optional with `x_vector_only_mode=true`. |
 | `--language` | language code | empty string | Text language hint. |
-| `--text-chunk-size` | integer chars | `8192` | Long-form text chunk size. Each chunk is voiced separately; with the session option `qwen3_tts.stitch_decode=true` the talker still runs per chunk but the codes of all chunks are voiced in one decoder pass. |
+| `--text-chunk-size` | integer chars | `200` offline on CPU (fork), else `8192` | Long-form text chunk size. `8192` keeps the whole text in one sequence, see [Native Batching](#native-batching). Each chunk is voiced separately; with the session option `qwen3_tts.stitch_decode=true` the talker still runs per chunk but the codes of all chunks are voiced in one decoder pass. |
 | `--max-tokens` | positive integer | checkpoint generation config (`2048` if absent) | Maximum generated speech tokens per chunk. |
 
 ## Qwen3 TTS CustomVoice
@@ -77,7 +77,7 @@ audiocpp_cli --task tts --family qwen3_tts --model models/Qwen3-TTS-12Hz-0.6B-Cu
 | `--speaker` | packaged speaker name | required | Built-in speaker id, such as `Vivian` or `Ryan`. |
 | `--instruct` | text | empty string | Style or emotion instruction. |
 | `--language` | language code | empty string | Text language hint. |
-| `--text-chunk-size` | integer chars | `8192` | Long-form text chunk size. Each chunk is voiced separately; with the session option `qwen3_tts.stitch_decode=true` the talker still runs per chunk but the codes of all chunks are voiced in one decoder pass. |
+| `--text-chunk-size` | integer chars | `200` offline on CPU (fork), else `8192` | Long-form text chunk size. `8192` keeps the whole text in one sequence, see [Native Batching](#native-batching). Each chunk is voiced separately; with the session option `qwen3_tts.stitch_decode=true` the talker still runs per chunk but the codes of all chunks are voiced in one decoder pass. |
 | `--max-tokens` | positive integer | checkpoint generation config (`2048` if absent) | Maximum generated speech tokens per chunk. |
 
 ## Qwen3 TTS VoiceDesign
@@ -194,8 +194,8 @@ In server configs, put the same keys and values in the model's `session_options`
 | `qwen3_tts.stream_decoder` | `windowed`, `stateful` | `windowed`; `stateful` with `cuda_perf` | GGML streaming decoder. `stateful` carries convolution and attention history and caches graphs for exact chunk lengths. Uses more graph memory and can change audio. |
 | `qwen3_tts.stitch_decode` | bool | `false` | Voice the concatenated speech codes of all text chunks in one decoder pass instead of voicing each chunk separately. Per-chunk voicing voices the voice-clone reference once per chunk and zeroes the stateful vocoder cache at every chunk boundary (measured on RK3588, 300 characters, 22.5 s reference: 7 vocoder runs for 159.9 s against 1 run for 57.5 s); the stitched pass costs device memory proportional to the utterance, since one decode call builds a vocoder graph sized by its frame count. |
 | `qwen3_tts.reference_decoder_cache` | bool | `true` on CPU, else `false` (fork) | Offline voice cloning. The speech decoder normally decodes the reference codes together with every utterance and trims them off. With this option it decodes the reference once per cached voice prompt, keeps the convolution and attention state after it (about 5 MiB of host memory per voice), and decodes only the new codes of later utterances. The first utterance of a voice gains nothing and spends 5 to 8 % more decoder time. Same audio length and chunk boundaries; samples differ by rounding: about 100 dB SNR against the joint decode with F32 linear weights (`speech_decoder_weight_type=f32`), 36 to 49 dB with Q8_0, which amplifies the last bits when it quantizes activations. Applies to references shorter than 300 codec frames (24 s), longer ones are decoded as before; streaming is unchanged; requires the GGML decoder, and has no effect with `voice_prompt_cache_slots=0`. Validated on CPU. |
-| `qwen3_tts.text_chunk_size` | positive integer | `8192` | Split length, in characters, of offline requests that do not set `text_chunk_size`. Streaming ignores it. |
-| `qwen3_tts.offline_batch_size` | integer 1..16 | `1` | Sequences generated together: the requests of `run_batch()` and the text chunks of one offline request, see [Native Batching](#native-batching). `1` turns batching off. Above 1 requires the CPU backend with `activation_type=f32`, `kv_cache_type=f32`, `kv_cache_write=standard` and `talker_kv_cache_alignment=1`; elsewhere the session is refused. |
+| `qwen3_tts.text_chunk_size` | positive integer | `8192`; `200` in `run()` with `offline_batch_size` above 1 for Base and CustomVoice (fork) | Split length, in characters, of offline requests that do not set `text_chunk_size`. Streaming ignores it. |
+| `qwen3_tts.offline_batch_size` | integer 1..16 | `6` where the requirements hold (fork), else `1` | Sequences generated together: the requests of `run_batch()` and the text chunks of one offline request, see [Native Batching](#native-batching). `1` turns batching off. Above 1 requires the CPU backend with `activation_type=f32`, `kv_cache_type=f32`, `kv_cache_write=standard` and `talker_kv_cache_alignment=1`; elsewhere the session is refused. |
 | `qwen3_tts.voice_prompt_cache_slots` | nonnegative integer | `1` | Cached voice-clone prompts; `0` disables prompt caching. |
 | `qwen3_tts.weight_type` | `native`, `f32`, `f16`, `bf16`, `q8_0` | `native` | Talker weight storage fallback. |
 | `qwen3_tts.talker_weight_type` | `native`, `f32`, `f16`, `bf16`, `q8_0` | inherits `weight_type` | Explicit talker weight storage override. |
@@ -274,19 +274,24 @@ audiocpp_server --backend cpu --threads 8 --family qwen3_tts --task clon \
   failed request are not generated further.
 - The text chunks of one offline request take lanes in the same way, in `run()` and
   `/v1/audio/speech` as well as in a batch, and are joined in order. Only a text
-  longer than `text_chunk_size` has more than one: with the default 8192 nearly
-  every text is one sequence, `text_chunk_size=200` splits it at sentence ends. Each
-  chunk starts its intonation anew, as without lanes; VoiceDesign also designs the
-  voice anew for each chunk.
-- Streaming requests are generated in order, one chunk at a time.
+  longer than `text_chunk_size` has more than one. Each chunk starts its intonation
+  anew, as without lanes; VoiceDesign also designs the voice anew for each chunk.
+- Fork defaults on the CPU backend: 6 lanes, and a single offline text of Base or
+  CustomVoice above 200 characters is split at sentence ends (at a comma or a space
+  where a sentence is longer). The requests of a batch stay as the client cut them.
+  To get a whole phrase as one sequence, send `text_chunk_size=8192` with the request
+  (`"options": {"text_chunk_size": 8192}` in `/v1/audio/speech`), or set the session
+  option `qwen3_tts.text_chunk_size=8192` for all requests; the lanes then serve only
+  `run_batch()`. `qwen3_tts.offline_batch_size=1` restores the upstream behaviour altogether.
+- Streaming requests are never split by these defaults nor batched. A stream that sets
+  `text_chunk_size` itself is generated in order, one chunk at a time.
 - The weights and the speech decoder are shared. A lane adds its talker K/V cache,
   about 0.22 MiB per row (12.5 rows per second of audio) for the 1.7B models. The
   cache stays for the next batch up to 2560 rows of all lanes together (about
   560 MiB); a larger one is released when its batch ends.
 - Only the CPU backend batches, with the cache settings listed for
-  `qwen3_tts.offline_batch_size`. With other settings, and with one lane (the default),
-  `run_batch()` is not available and `/v1/tasks/batch` answers 400: send the requests
-  one by one.
+  `qwen3_tts.offline_batch_size`. With other settings, and with one lane, `run_batch()` is not
+  available and `/v1/tasks/batch` answers 400: send the requests one by one.
 
 ## Rockchip NPU decoder
 
