@@ -179,6 +179,102 @@ bool run_gate(cd::Isa isa, int64_t T, int64_t C, bool with_cond, int threads, st
     return ok;
 }
 
+// ConvTranspose1d with K = J * s in polyphase form (polyphase_weight + a stride-1 convolution + interleaved
+// phases), padded and with a history, against ggml_conv_transpose_1d.
+bool run_polyphase(int64_t ic, int64_t oc, int64_t taps, int64_t s, int64_t t, bool history, int threads, std::mt19937 & rng,
+                   cd::Isa isa, bool amx) {
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(ggml_init({512ULL * 1024 * 1024, nullptr, false}), ggml_free);
+    auto * g = ctx.get();
+    const int64_t k = taps * s;
+    const int64_t h = history ? taps - 1 : 0;
+    const auto xv = random_values(rng, static_cast<size_t>((h + t) * ic), 1.0F);  // history first in every row
+    const auto wv = random_values(rng, static_cast<size_t>(k * oc * ic), 1.0F / std::sqrt(static_cast<float>(ic * taps)));
+    auto * all = tensor_with(g, xv, h + t, ic);
+    auto * full = ggml_conv_transpose_1d(g, tensor_with(g, wv, k, oc, ic), all, static_cast<int>(s), 0, 1);
+    auto * ref = ggml_cont(g, ggml_view_2d(g, full, t * s, oc, full->nb[1], static_cast<size_t>(h * s) * sizeof(float)));
+
+    cd::Params p;
+    p.in_channels = ic;
+    p.out_channels = oc * s;
+    p.kernel = taps;
+    p.pad_left = history ? 0 : taps - 1;
+    p.isa = isa;
+    p.amx = amx;
+    const auto weight = cd::polyphase_weight(wv.data(), ic, oc, k, s);
+    ggml_tensor * pw = nullptr;
+    if (amx) {
+        const auto packed = cd::pack_weight_amx(weight.data(), oc * s, ic, taps);
+        pw = ggml_new_tensor_1d(g, GGML_TYPE_BF16, static_cast<int64_t>(packed.size()));
+        std::memcpy(pw->data, packed.data(), packed.size() * sizeof(uint16_t));
+    } else {
+        const auto packed = cd::pack_weight(weight.data(), oc * s, ic, taps);
+        pw = tensor_with(g, packed, static_cast<int64_t>(packed.size()));
+    }
+    auto * x = ggml_view_2d(g, all, t, ic, all->nb[1], static_cast<size_t>(h) * sizeof(float));
+    auto * state = h > 0 ? ggml_view_2d(g, all, h, ic, all->nb[1], 0) : nullptr;
+    auto * z = cd::conv(g, x, state, pw, nullptr, nullptr, &p);
+    auto * out = ggml_cont(g, ggml_permute(g, ggml_reshape_3d(g, z, t, s, oc), 1, 0, 2, 3));
+
+    auto * graph = ggml_new_graph_custom(g, 256, false);
+    ggml_build_forward_expand(graph, ref);
+    ggml_build_forward_expand(graph, out);
+    engine::test::require(ggml_graph_compute_with_ctx(g, graph, threads) == GGML_STATUS_SUCCESS, "graph compute");
+    const auto * a = static_cast<const float *>(ref->data);
+    const auto * b = static_cast<const float *>(out->data);
+    double num = 0.0, den = 0.0;
+    for (int64_t i = 0; i < t * s * oc; ++i) {
+        num += (static_cast<double>(a[i]) - b[i]) * (static_cast<double>(a[i]) - b[i]);
+        den += static_cast<double>(a[i]) * a[i];
+    }
+    const double rel = std::sqrt(num / den);
+    const bool ok = rel < (amx ? 1e-2 : 1e-5);
+    std::printf("%s %-6s polyphase ic=%lld oc=%lld k=%lld s=%lld t=%lld history=%d threads=%d: rel L2 %.2e\n", ok ? "ok  " : "FAIL",
+                amx ? "amx" : cd::isa_name(isa), static_cast<long long>(ic), static_cast<long long>(oc), static_cast<long long>(k), static_cast<long long>(s),
+                static_cast<long long>(t), history ? 1 : 0, threads, rel);
+    return ok;
+}
+
+// Snake and SnakeBeta in the gather, on x and on the state, against sin() in double: a 1x1 identity convolution.
+bool run_snake(cd::Isa isa, bool gain, float amplitude, std::mt19937 & rng) {
+    constexpr int64_t kChannels = 16, kFrames = 333, kState = 5;
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(ggml_init({16ULL * 1024 * 1024, nullptr, false}), ggml_free);
+    auto * g = ctx.get();
+    const auto xv = random_values(rng, static_cast<size_t>(kChannels * kFrames), amplitude);
+    const auto sv = random_values(rng, static_cast<size_t>(kChannels * kState), amplitude);
+    std::vector<float> alpha, beta, identity(static_cast<size_t>(kChannels * kChannels), 0.0F);
+    for (int64_t c = 0; c < kChannels; ++c) {
+        alpha.push_back(std::exp(-3.0F + 0.5F * static_cast<float>(c)));  // 0.05 .. 90
+        beta.push_back(std::exp(3.0F - 0.4F * static_cast<float>(c)));
+        identity[static_cast<size_t>(c * kChannels + c)] = 1.0F;
+    }
+    cd::Params p;
+    p.in_channels = p.out_channels = kChannels;
+    p.isa = isa;
+    p.pre_snake_alpha = alpha.data();
+    p.pre_snake_gain = gain ? beta.data() : nullptr;
+    const auto packed = cd::pack_weight(identity.data(), kChannels, kChannels, 1);
+    auto * out = cd::conv(g, tensor_with(g, xv, kFrames, kChannels), tensor_with(g, sv, kState, kChannels),
+                          tensor_with(g, packed, static_cast<int64_t>(packed.size())), nullptr, nullptr, &p);
+    auto * graph = ggml_new_graph_custom(g, 16, false);
+    ggml_build_forward_expand(graph, out);
+    engine::test::require(ggml_graph_compute_with_ctx(g, graph, 3) == GGML_STATUS_SUCCESS, "graph compute");
+    double worst = 0.0;  // error over the size of the argument and the result
+    for (int64_t c = 0; c < kChannels; ++c) {
+        const double a = alpha[static_cast<size_t>(c)];
+        const double b = gain ? static_cast<double>(beta[static_cast<size_t>(c)]) : 1.0 / a;
+        for (int64_t i = 0; i < kState + kFrames; ++i) {
+            const double v = i < kState ? sv[static_cast<size_t>(c * kState + i)] : xv[static_cast<size_t>(c * kFrames + i - kState)];
+            const double s = std::sin(a * v);
+            const double y = static_cast<const float *>(out->data)[c * (kState + kFrames) + i];
+            worst = std::max(worst, std::fabs(y - (v + s * s * b)) / (std::fabs(v) + b * (1.0 + std::fabs(a * v))));
+        }
+    }
+    const bool ok = worst < 3e-7;
+    std::printf("%s %-6s %s amplitude=%g: worst error %.2e\n", ok ? "ok  " : "FAIL", cd::isa_name(isa),
+                gain ? "SnakeBeta" : "Snake", amplitude, worst);
+    return ok;
+}
+
 bool throws(cd::Policy policy, engine::core::BackendType backend) {
     try {
         cd::select(policy, backend);
@@ -270,6 +366,10 @@ int main() {
                 ok = run(c, isa, threads, rng) && ok;
             }
         }
+        for (const float amplitude : {0.1F, 1.0F, 30.0F}) {
+            ok = run_snake(isa, false, amplitude, rng) && ok;
+            ok = run_snake(isa, true, amplitude, rng) && ok;
+        }
         for (const int threads : {1, 4}) {
             ok = run_gate(isa, 44, 192, true, threads, rng) && ok;
             ok = run_gate(isa, 37, 5, false, threads, rng) && ok;
@@ -295,6 +395,29 @@ int main() {
     } else {
         std::printf("amx: not available, skipped\n");
     }
+    for (const auto isa : {cd::Isa::Avx512, cd::Isa::Avx2, cd::Isa::Scalar}) {
+        for (const bool amx : {false, true}) {
+            if (!cd::cpu_supports(isa) || (amx && (isa != cd::Isa::Avx512 || !cd::amx_available()))) {
+                continue;
+            }
+            for (const int64_t s : {2, 3, 4, 5, 8}) {
+                for (const int64_t taps : {1, 2, 3}) {
+                    for (const int64_t t : {1, 4, 37, 300}) {
+                        for (const bool history : {false, true}) {
+                            ok = run_polyphase(96, 48, taps, s, t, history, t == 37 ? 1 : 6, rng, isa, amx) && ok;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    bool rejected = false;
+    try {
+        cd::polyphase_weight(nullptr, 32, 16, 5, 4);
+    } catch (const std::runtime_error &) {
+        rejected = true;
+    }
+    engine::test::require(rejected, "the polyphase form rejects a kernel that is not a multiple of the stride");
     engine::test::require(ok, "conv1d_direct differs from the ggml path");
     std::printf("all ok\n");
     return 0;

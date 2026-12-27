@@ -88,7 +88,9 @@ struct Params {
     int64_t fp16_chunk = 0;
     // Snake applied to x (and the state) as it is gathered, y = v + sin(a v)^2 / a with a = pre_snake_alpha[ci]
     // (host F32 [IC], must outlive the graph); null = none. Not combined with pre_slope. Vectorized sin (a few ulp).
+    // SnakeBeta, y = v + sin(a v)^2 b with b = pre_snake_gain[ci], where the gain is given (same rules).
     const float * pre_snake_alpha = nullptr;
+    const float * pre_snake_gain = nullptr;
 };
 
 // Fork patch: AMX-BF16 for conv1d_direct. True when this build and CPU can run it (core::amx::bf16_available(), so
@@ -107,6 +109,14 @@ std::vector<uint16_t> pack_weight_fp16(const float * weight, int64_t out_channel
 // Conv1d weight [OC][IC][K] (PyTorch order) -> [OC][K][ICp] BF16 bits (round to nearest even), ICp = IC rounded up to 32,
 // zero-padded: rows of the AMX A tiles.
 std::vector<uint16_t> pack_weight_amx(const float * weight, int64_t out_channels, int64_t in_channels, int64_t kernel);
+
+// ConvTranspose1d weight [IC][OC][K] (PyTorch order) with stride s, K = J * s -> [OC * s][IC][J], the weight of its
+// polyphase form: a stride-1 Conv1d with J taps and OC * s outputs (for pack_weight or pack_weight_amx; unlike
+// pack_transposed_weight, for any stride). Output channel oc * s + r of that convolution at step m, over x with J - 1
+// zero (or history) frames in front, is frame m * s + r of channel oc: the first T * s frames of the transposed
+// convolution. Throws unless K % s == 0.
+std::vector<float> polyphase_weight(const float * weight, int64_t in_channels, int64_t out_channels, int64_t kernel,
+                                    int64_t stride);
 
 // Conv1d (stride 1): y [T_out, OC] = post(conv(pad(concat(state, pre(x)))) + bias) + residual,
 // T_out = pad_left + S + T + pad_right - (K - 1) * dilation.
