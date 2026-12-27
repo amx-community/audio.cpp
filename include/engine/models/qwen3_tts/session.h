@@ -67,11 +67,13 @@ private:
     };
 
     Qwen3TTSRequest make_request(const runtime::TaskRequest & request) const;
-    runtime::TaskResult synthesize(const runtime::TaskRequest & request, bool streaming);
+    runtime::TaskResult synthesize(const runtime::TaskRequest & request, bool streaming, int64_t default_text_chunk_size);
     // Generates the text chunks of all requests in shared batches. A request is delivered when its last chunk is ready;
     // one that fails leaves its exception in the returned list, at its index.
     std::vector<std::exception_ptr> synthesize_batch(
-        const std::vector<runtime::TaskRequest> & requests, const ResultCallback & on_result);
+        const std::vector<runtime::TaskRequest> & requests,
+        const ResultCallback & on_result,
+        int64_t default_text_chunk_size);
     Qwen3TalkerPrefill build_prefill(const Qwen3TTSRequest & request, std::shared_ptr<VoicePromptCacheEntry> & voice);
     runtime::AudioBuffer decode_speech(const Qwen3SpeechCodes & codes,
         VoicePromptCacheEntry * voice = nullptr) const;
@@ -111,8 +113,10 @@ private:
     bool stitch_decode_ = false;
     // Offline cloning: keep the decoder state after the reference instead of decoding the reference on every request.
     bool reference_decoder_cache_ = false;
-    // Sequences generated together by run_batch(); 1 is no batching.
+    // Sequences generated together: requests of run_batch(), text chunks of one offline request. 1 is no batching.
     int64_t offline_batch_size_ = 1;
+    // Where offline requests are split that do not set text_chunk_size themselves.
+    int64_t text_chunk_size_ = 0;
     Qwen3TextTokenizer text_tokenizer_;
     Qwen3Talker talker_;
     std::shared_ptr<const Qwen3TalkerWeightsRuntime> talker_weights_;

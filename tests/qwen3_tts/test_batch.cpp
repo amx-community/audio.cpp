@@ -8,6 +8,7 @@
 //   - long: an utterance above that does not change its neighbours, whose cache grows with it, and repeats itself. Not with
 //     attention=eager, where its bits depend on the size of the cache, which an earlier batch leaves larger; the same
 //     holds for run().
+//   - chunks: run() of one long text gives the same audio with its chunks in lanes and in turn.
 //   - offered: run_batch() exists only with more than one lane, which other backends, types and an aligned K/V cache refuse.
 //   - empty, one: a batch of no request and of one.
 //   - invalid: requests that cannot be served are reported after the others were delivered.
@@ -407,6 +408,7 @@ int main(int argc, char ** argv) {
                 auto & batched = *session;
                 const std::string suffix = " lanes=" + std::to_string(count);
                 check_batch("batch" + suffix, run_batch(batched, requests), expected);
+                check("chunks" + suffix, same_audio(run_one(offline, requests[8]), expected[8]));
                 if (repeat > 0 && count == lanes.back()) {
                     bool same = true;
                     // The graphs change size from batch to batch, so the peaks of two quarters are compared.

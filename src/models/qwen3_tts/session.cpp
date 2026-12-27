@@ -214,6 +214,14 @@ void throw_batch_errors(const std::vector<std::exception_ptr> & errors) {
     throw std::runtime_error(message);
 }
 
+int64_t text_chunk_size_from_options(const runtime::SessionOptions & options) {
+    const auto value = runtime::parse_i64_option(options.options, {"qwen3_tts.text_chunk_size"});
+    if (value && *value <= 0) {
+        throw std::runtime_error("qwen3_tts.text_chunk_size must be positive");
+    }
+    return value.value_or(kDefaultTextChunkSize);
+}
+
 struct PerfSettings {
     // Unset selects manual prefill with contiguous-K/V flash cached decoding.
     std::optional<core::AttentionPreference> attention = std::nullopt;
@@ -527,6 +535,7 @@ Qwen3TTSSession::Qwen3TTSSession(
             key != "qwen3_tts.stitch_decode" &&
             key != "qwen3_tts.reference_decoder_cache" &&
             key != "qwen3_tts.offline_batch_size" &&
+            key != "qwen3_tts.text_chunk_size" &&
             key != "qwen3_tts.mem_saver") {
             throw std::runtime_error("unknown Qwen3 TTS session option: " + key);
         }
@@ -549,6 +558,7 @@ Qwen3TTSSession::Qwen3TTSSession(
         talker_weights_,
         assets_->config.talker.max_position_embeddings,
         assets_->config.max_new_tokens);
+    text_chunk_size_ = text_chunk_size_from_options(options);
     const auto tokenizer_config = assets_->resources.parse_json("speech_tokenizer_config");
     const auto decoder_config = codecs::parse_qwen3_audio_tokenizer_decoder_config(tokenizer_config);
     speech_decoder_code_groups_ = decoder_config.num_quantizers;
@@ -638,7 +648,7 @@ runtime::TaskResult Qwen3TTSSession::run(const runtime::TaskRequest & request) {
     if (task_.mode != runtime::RunMode::Offline) {
         throw std::runtime_error("Qwen3 TTS run requires an offline session");
     }
-    return synthesize(request, false);
+    return synthesize(request, false, text_chunk_size_);
 }
 
 void Qwen3TTSSession::run_requests(const std::vector<runtime::TaskRequest> & requests, const ResultCallback & on_result) {
@@ -646,7 +656,7 @@ void Qwen3TTSSession::run_requests(const std::vector<runtime::TaskRequest> & req
     if (requests.size() == 1) {
         runtime::TaskResult result;
         try {
-            result = synthesize(requests.front(), false);
+            result = synthesize(requests.front(), false, text_chunk_size_);
         } catch (const std::exception &) {
             if (core::is_run_cancelled()) {
                 throw;
@@ -656,7 +666,7 @@ void Qwen3TTSSession::run_requests(const std::vector<runtime::TaskRequest> & req
         on_result(0, std::move(result));
         return;
     }
-    throw_batch_errors(synthesize_batch(requests, on_result));
+    throw_batch_errors(synthesize_batch(requests, on_result, text_chunk_size_));
 }
 
 std::vector<runtime::TaskResult> BatchedQwen3TTSSession::run_batch(const std::vector<runtime::TaskRequest> & requests) {
@@ -680,7 +690,7 @@ std::unique_ptr<runtime::IVoiceTaskSession> make_qwen3_tts_session(
 }
 
 runtime::TaskResult Qwen3TTSSession::generate_stream(const runtime::TaskRequest & request) {
-    return synthesize(request, true);
+    return synthesize(request, true, kDefaultTextChunkSize);
 }
 
 void Qwen3TTSSession::reset_stream_state() {
@@ -816,7 +826,10 @@ runtime::AudioBuffer Qwen3TTSSession::generate_audio(
     return audio;
 }
 
-runtime::TaskResult Qwen3TTSSession::synthesize(const runtime::TaskRequest & request, bool streaming) {
+runtime::TaskResult Qwen3TTSSession::synthesize(
+    const runtime::TaskRequest & request,
+    bool streaming,
+    int64_t default_text_chunk_size) {
     require_prepared("Qwen3 TTS run");
     const auto wall_start = Clock::now();
     const int64_t stream_frames = streaming
@@ -830,8 +843,19 @@ runtime::TaskResult Qwen3TTSSession::synthesize(const runtime::TaskRequest & req
         : runtime::StreamingAudioChunkPolicy::Grow;
     TalkerCachedStepReleaseGuard release_talker_cached_step_graph(talker_step_.get(), mem_saver_);
     const int64_t text_chunk_size =
-        engine::text::parse_text_chunk_size_override(request.options).value_or(kDefaultTextChunkSize);
+        engine::text::parse_text_chunk_size_override(request.options).value_or(default_text_chunk_size);
     const auto chunk_requests = runtime::chunk_text_request(request, text_chunk_size);
+    if (!streaming && offline_batch_size_ > 1 && chunk_requests.size() > 1) {
+        runtime::TaskResult result;
+        const auto errors = synthesize_batch(
+            {request},
+            [&result](size_t, runtime::TaskResult batched) { result = std::move(batched); },
+            default_text_chunk_size);
+        if (errors.front() != nullptr) {
+            std::rethrow_exception(errors.front());
+        }
+        return result;
+    }
     if (assets_->config.variant == Qwen3TTSVariant::VoiceDesign) {
         Qwen3TTSVoiceDesignPromptBuilder prompt_builder(
             text_tokenizer_,
@@ -995,7 +1019,8 @@ Qwen3TalkerPrefill Qwen3TTSSession::build_prefill(
 
 std::vector<std::exception_ptr> Qwen3TTSSession::synthesize_batch(
     const std::vector<runtime::TaskRequest> & requests,
-    const ResultCallback & on_result) {
+    const ResultCallback & on_result,
+    int64_t default_text_chunk_size) {
     const auto wall_start = Clock::now();
     TalkerCachedStepReleaseGuard release_talker_step_graphs(talker_step_.get(), mem_saver_);
     struct PendingRequest {
@@ -1032,7 +1057,7 @@ std::vector<std::exception_ptr> Qwen3TTSSession::synthesize_batch(
         try {
             auto & request = pending[index];
             request.chunks = runtime::chunk_text_request(requests[index],
-                engine::text::parse_text_chunk_size_override(requests[index].options).value_or(kDefaultTextChunkSize));
+                engine::text::parse_text_chunk_size_override(requests[index].options).value_or(default_text_chunk_size));
             request.audio.resize(request.chunks.size());
             request.codes.resize(request.chunks.size());
             request.remaining = request.chunks.size();

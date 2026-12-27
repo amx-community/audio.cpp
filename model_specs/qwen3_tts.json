@@ -226,10 +226,21 @@
         "default": false
       },
       {
+        "name": "text_chunk_size",
+        "type": "int",
+        "description": "Maximum UTF-8 codepoints per text chunk of offline requests that do not set text_chunk_size; default 8192. Streaming ignores it.",
+        "required": false,
+        "min": 1,
+        "default": 8192
+      },
+      {
         "name": "offline_batch_size",
-        "type": "integer",
-        "description": "Sequences generated together by run_batch() (the server's /v1/tasks/batch), 1 to 16: every pass over the talker and code predictor weights serves all of them. Default 1 turns batching off, and /v1/tasks/batch is refused. Above 1 requires the CPU backend with activation_type=f32, kv_cache_type=f32, kv_cache_write=standard and talker_kv_cache_alignment=1.",
-        "default": "1"
+        "type": "int",
+        "description": "Sequences generated together, 1 to 16: the requests of run_batch() (the server's /v1/tasks/batch) and the text chunks of one offline request share every pass over the talker and code predictor weights. Default 1 turns batching off, and /v1/tasks/batch is refused. Above 1 requires the CPU backend with activation_type=f32, kv_cache_type=f32, kv_cache_write=standard and talker_kv_cache_alignment=1.",
+        "required": false,
+        "min": 1,
+        "max": 16,
+        "default": 1
       },
       {
         "name": "stitch_decode",
