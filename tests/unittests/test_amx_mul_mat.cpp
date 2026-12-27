@@ -1,7 +1,7 @@
 // MUL_MAT with a Q8_0 weight in ggml's AMX buffer against a scalar reference with the same arithmetic (integer sum per
 // block, one fused multiply-add per block in the order of K): the result must repeat it to the bit for every shape and
 // thread count, however the rows and columns are packed and split. The other quantized types: every thread count
-// against one thread.
+// against one thread and one row at a time, so that a batch of sequences gets the bits of single ones.
 #include "test_assert.h"
 
 #include "ggml-backend.h"
@@ -15,6 +15,7 @@
 #include <memory>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -33,6 +34,7 @@ ggml_backend_buffer_type_t amx_buffer_type() {
 
 struct Case {
     int64_t k, n, m, batch;
+    int64_t ne3 = 1;  // `batch` counts all matrices: ne2 * ne3
 };
 
 struct BlockQ8 {
@@ -89,8 +91,10 @@ int run(ggml_backend_t backend, ggml_backend_buffer_type_t buft, ggml_type type,
     BufferPtr wbuf(ggml_backend_alloc_ctx_tensors_from_buft(wctx.get(), buft), ggml_backend_buffer_free);
     engine::test::require(wbuf != nullptr, "AMX buffer allocation failed");
     ggml_backend_tensor_set(w, wq.data(), 0, wq.size());
-    auto * in = ggml_new_tensor_3d(gctx.get(), GGML_TYPE_F32, c.k, c.m, c.batch);
+    auto * in = ggml_new_tensor_4d(gctx.get(), GGML_TYPE_F32, c.k, c.m, c.batch / c.ne3, c.ne3);
     auto * out = ggml_mul_mat(gctx.get(), w, in);
+    // right after the output in the buffer: a kernel that writes past its end shows here
+    auto * guard = ggml_new_tensor_1d(gctx.get(), GGML_TYPE_F32, 4096);
     BufferPtr gbuf(ggml_backend_alloc_ctx_tensors(gctx.get(), backend), ggml_backend_buffer_free);
     engine::test::require(ggml_backend_supports_op(backend, out), "AMX buffer does not take this MUL_MAT");
     auto * graph = ggml_new_graph(gctx.get());
@@ -100,16 +104,38 @@ int run(ggml_backend_t backend, ggml_backend_buffer_type_t buft, ggml_type type,
     std::vector<float> want;
     if (type == GGML_TYPE_Q8_0) {
         want = reference_q8_0(c, wq, x);
+    } else {
+        const int64_t rows = c.m * c.batch;
+        ContextPtr rctx(ggml_init({ggml_tensor_overhead() * 4 + ggml_graph_overhead(), nullptr, true}), ggml_free);
+        auto * row_in = ggml_new_tensor_1d(rctx.get(), GGML_TYPE_F32, c.k);
+        auto * row_out = ggml_mul_mat(rctx.get(), w, row_in);
+        BufferPtr rbuf(ggml_backend_alloc_ctx_tensors(rctx.get(), backend), ggml_backend_buffer_free);
+        auto * row_graph = ggml_new_graph(rctx.get());
+        ggml_build_forward_expand(row_graph, row_out);
+        ggml_backend_cpu_set_n_threads(backend, 1);
+        want.resize(static_cast<size_t>(c.n * rows));
+        for (int64_t row = 0; row < rows; ++row) {
+            ggml_backend_tensor_set(row_in, x.data() + row * c.k, 0, ggml_nbytes(row_in));
+            engine::test::require(ggml_backend_graph_compute(backend, row_graph) == GGML_STATUS_SUCCESS, "graph failed");
+            ggml_backend_tensor_get(row_out, want.data() + row * c.n, 0, ggml_nbytes(row_out));
+        }
     }
     int failed = 0;
     std::vector<float> got(static_cast<size_t>(c.n * c.m * c.batch));
     for (const int nth : threads) {
         ggml_backend_cpu_set_n_threads(backend, nth);
         std::memset(out->data, 0xff, ggml_nbytes(out));
+        std::memset(guard->data, 0x5a, ggml_nbytes(guard));
         engine::test::require(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS, "graph failed");
         ggml_backend_tensor_get(out, got.data(), 0, got.size() * sizeof(float));
-        if (want.empty()) {
-            want = got;  // the first entry of `threads` is 1
+        const auto * guard_bytes = static_cast<const uint8_t *>(guard->data);
+        for (size_t i = 0; i < ggml_nbytes(guard); ++i) {
+            if (guard_bytes[i] != 0x5a) {
+                std::printf("FAIL %s K=%lld N=%lld M=%lld batch=%lld threads=%d: changed byte %zu after the output\n",
+                    ggml_type_name(type), (long long) c.k, (long long) c.n, (long long) c.m, (long long) c.batch, nth, i);
+                ++failed;
+                break;
+            }
         }
         if (std::memcmp(got.data(), want.data(), got.size() * sizeof(float)) != 0) {
             size_t bad = 0;
@@ -155,9 +181,23 @@ int main() {
             }
         }
     }
+    for (const auto type : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K}) {  // lanes of a batch of sequences
+        for (const int64_t m : {2, 3, 4, 6, 8, 16}) {
+            for (const auto & [k, n] : {std::pair<int64_t, int64_t>{2048, 2048}, {2048, 6144}, {6144, 2048}, {1024, 3072}, {3072, 1024}}) {
+                check(type, {k, n, m, 1}, {1, 6, 7, 16, 24});
+            }
+        }
+    }
     check(GGML_TYPE_Q8_0, {2048, 128, 700, 1}, some);  // more rows than one L2-sized block of the input
     check(GGML_TYPE_Q8_0, {128, 64, 5, 3}, some);      // batches
     check(GGML_TYPE_Q8_0, {128, 64, 1, 3}, some);
+    check(GGML_TYPE_Q8_0, {128, 64, 5, 6, 2}, some);   // ne2 = 3, ne3 = 2
+    check(GGML_TYPE_Q8_0, {96, 32, 13, 4, 4}, all);    // ne2 = 1, ne3 = 4
+    check(GGML_TYPE_Q8_0, {2048, 64, 390, 1}, some);   // last block of groups holds one group
+    check(GGML_TYPE_Q8_0, {64, 32, 12, 1}, all);
+    check(GGML_TYPE_Q8_0, {64, 32, 25, 1}, all);
+    check(GGML_TYPE_Q8_0, {32, 2048, 1, 1}, all);
+    check(GGML_TYPE_Q8_0, {32, 64, 40, 1}, some);
     std::printf("amx_mul_mat_test: %d cases, %s\n", cases, failed == 0 ? "all identical to the reference" : "FAILED");
     return failed == 0 ? 0 : 1;
 }

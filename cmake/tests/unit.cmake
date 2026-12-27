@@ -584,7 +584,13 @@ endif()
 add_engine_test(conv1d_direct_test tests/unittests/test_conv1d_direct.cpp)
 
 # amx_mul_mat: MUL_MAT with Q8_0 weights in ggml's AMX buffer against a scalar reference
-add_engine_test(amx_mul_mat_test tests/unittests/test_amx_mul_mat.cpp)
+# (it calls the CPU backend directly, which a build with loadable backends does not link)
+if (NOT GGML_BACKEND_DL)
+    add_engine_test(amx_mul_mat_test tests/unittests/test_amx_mul_mat.cpp)
+    # the same through the tiles, which GGML_AMX_Q8_ROWS=0 brings back
+    add_test(NAME amx_mul_mat_tiles_test COMMAND amx_mul_mat_test)
+    set_tests_properties(amx_mul_mat_tiles_test PROPERTIES ENVIRONMENT "GGML_AMX_Q8_ROWS=0")
+endif()
 
 # hift_vocoder: the vocoder's conv1d_direct path against its ggml_conv_1d graphs (generated weights)
 add_engine_test(hift_vocoder_direct_test tests/unittests/test_hift_vocoder_direct.cpp)

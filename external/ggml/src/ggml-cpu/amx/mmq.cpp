@@ -11,6 +11,8 @@
 #include "quants.h"
 #include "ggml-quants.h"
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <type_traits>
 
 #if defined(__gnu_linux__)
@@ -2232,6 +2234,77 @@ void tinygemm_kernel_amx(int M, int N, int KB, const void * RESTRICT _A, const v
     return;
 }
 
+// fork patch: Q8_0 rows against packed Q8_0 with AVX512-VNNI, for any number of rows. Every block of 32 inputs has its
+// own float scales, so the tiles spend most of their time outside the tile unit: they store the integers of each block,
+// convert them and update an output that is spread over the cache by its row stride. Here a group of rows stays in
+// registers over the whole K and each 16 columns of the weight are read from memory once for all rows. The arithmetic
+// (the integers, one fused multiply-add per block in the order of K) is the same, bit for bit.
+
+// what the kernel needs from a block of A next to its bytes
+struct q8_0_row_block {
+    float   d;    // scale
+    int32_t comp; // -128 * sum(qs), see the notes `s8s8 igemm compensation in avx512-vnni`
+};
+
+constexpr int kQ8RowsMax = 12;
+
+template <int ROWS>
+void tinygemm_kernel_q8_0_rows(int KB, const block_q8_0 * RESTRICT A, const q8_0_row_block * RESTRICT R,
+                               const char * RESTRICT B, float * RESTRICT C, int ldc) {
+    constexpr int TILE_SIZE = TILE_N * sizeof(block_q8_0);
+    const __m512i off = _mm512_set1_epi8(static_cast<char>(0x80));
+
+    __m512  vc[ROWS];
+    __m512i vs[ROWS];
+    Unroll<ROWS>{}([&](auto row) { vc[row] = _mm512_setzero_ps(); });
+
+    for (int i = 0; i < KB; ++i, B += TILE_SIZE) {
+        Unroll<ROWS>{}([&](auto row) { vs[row] = _mm512_set1_epi32(R[row * KB + i].comp); });
+        Unroll<8>{}([&](auto k) {
+            const __m512i vb = _mm512_xor_si512(_mm512_loadu_si512((const __m512i *)(B + k * 64)), off);
+            Unroll<ROWS>{}([&](auto row) {
+                int32_t a;
+                memcpy(&a, A[row * KB + i].qs + k * 4, sizeof(a));
+                vs[row] = _mm512_dpbusd_epi32(vs[row], vb, _mm512_set1_epi32(a));
+            });
+        });
+        const __m512 vd0 = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(B + TILE_N * TILE_K)));
+        Unroll<ROWS>{}([&](auto row) {
+            const __m512 vd1 = _mm512_set1_ps(R[row * KB + i].d);
+            vc[row] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(vs[row]), _mm512_mul_ps(vd0, vd1), vc[row]);
+        });
+    }
+
+    Unroll<ROWS>{}([&](auto row) { _mm512_storeu_ps(C + row * ldc, vc[row]); });
+}
+
+using q8_0_rows_kernel_t = void (*)(int, const block_q8_0 *, const q8_0_row_block *, const char *, float *, int);
+const q8_0_rows_kernel_t q8_0_rows_kernels[kQ8RowsMax] = {
+    tinygemm_kernel_q8_0_rows<1>,  tinygemm_kernel_q8_0_rows<2>,  tinygemm_kernel_q8_0_rows<3>,
+    tinygemm_kernel_q8_0_rows<4>,  tinygemm_kernel_q8_0_rows<5>,  tinygemm_kernel_q8_0_rows<6>,
+    tinygemm_kernel_q8_0_rows<7>,  tinygemm_kernel_q8_0_rows<8>,  tinygemm_kernel_q8_0_rows<9>,
+    tinygemm_kernel_q8_0_rows<10>, tinygemm_kernel_q8_0_rows<11>, tinygemm_kernel_q8_0_rows<12>,
+};
+
+// GGML_AMX_Q8_ROWS=0: tiles for several rows and the 64-column split for one row, as upstream
+inline bool q8_0_rows_enabled() {
+    static const bool enabled = [] {
+        const char * e = std::getenv("GGML_AMX_Q8_ROWS");
+        return e == nullptr || strcmp(e, "0") != 0;
+    }();
+    return enabled;
+}
+
+void quantize_q8_0_row(const float * RESTRICT x, block_q8_0 * RESTRICT A, q8_0_row_block * RESTRICT R, int KB) {
+    from_float<block_q8_0>(x, (char *) A, KB * QK8_0);
+    const __m512i off = _mm512_set1_epi8(static_cast<char>(0x80));
+    for (int i = 0; i < KB; ++i) {
+        const __m512i va = _mm512_zextsi256_si512(_mm256_loadu_si256((const __m256i *) A[i].qs));
+        R[i].d    = GGML_CPU_FP16_TO_FP32(A[i].d);
+        R[i].comp = -_mm512_reduce_add_epi32(_mm512_dpbusd_epi32(_mm512_setzero_si512(), off, va));
+    }
+}
+
 } // anonymous namespace
 
 // get the packed tensor size for quantized weights
@@ -2299,8 +2372,69 @@ size_t ggml_backend_amx_desired_wsize(const struct ggml_tensor * dst) {
         const size_t row_size_A = K / blck_size * sizeof(vec_dot_type);
         desired_wsize = n_batch * M * row_size_A;
     });
+    if (TYPE == GGML_TYPE_Q8_0 && q8_0_rows_enabled()) {
+        desired_wsize = GGML_PAD(desired_wsize, 64) + n_batch * M * (K / QK8_0) * sizeof(q8_0_row_block);
+    }
 
     return desired_wsize;
+}
+
+static void ggml_backend_amx_mul_mat_q8_0_rows(const ggml_compute_params * params, struct ggml_tensor * dst) {
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+
+    const int64_t M = dst->ne[1];
+    const int64_t K = src0->ne[0];
+    const int64_t ne2 = dst->ne[2];
+    const int64_t n_batch = ne2 * dst->ne[3];
+    const int KB = K / QK8_0;
+    const int NT = dst->ne[0] / TILE_N; // 16 columns each
+    const int ldc = dst->nb[1] / dst->nb[0];
+    const size_t tile_col_size = KB * TILE_N * sizeof(block_q8_0);
+
+    block_q8_0 * A = (block_q8_0 *) params->wdata;
+    q8_0_row_block * R = (q8_0_row_block *) ((char *) params->wdata + GGML_PAD(n_batch * M * KB * sizeof(block_q8_0), 64));
+    if (params->wsize < (size_t) ((char *) (R + n_batch * M * KB) - (char *) params->wdata)) {
+        GGML_ABORT("insufficient work space size");
+    }
+    parallel_for_ggml(params, n_batch * M, [&](int begin, int end) {
+        for (int i = begin; i < end; ++i) {
+            const char * x = (const char *) src1->data + ggml_batch_offset(src1, i / M, ne2) + (i % M) * src1->nb[1];
+            quantize_q8_0_row((const float *) x, A + (int64_t) i * KB, R + (int64_t) i * KB, KB);
+        }
+    });
+
+    ggml_barrier(params->threadpool);
+
+    // MG groups of at most kQ8RowsMax rows, as even as they get. The unit of work is one group against 16 columns; the
+    // units go group by group for the same columns, over blocks of groups that fit in half of a 2 MB L2. Every thread
+    // takes one run of consecutive units.
+    const int64_t MG = div_up<int64_t>(M, kQ8RowsMax);
+    const int64_t group_size = kQ8RowsMax * KB * (sizeof(block_q8_0) + sizeof(q8_0_row_block));
+    const int64_t MGB = std::max<int64_t>(1, (1024 * 1024) / group_size);
+    const int64_t n_units = n_batch * MG * NT;
+    const int64_t begin = n_units * params->ith / params->nth;
+    const int64_t end   = n_units * (params->ith + 1) / params->nth;
+
+    int64_t first = 0; // of the block of groups
+    for (int64_t batch = 0; batch < n_batch; ++batch) {
+        const char * B = (const char *) src0->data + ggml_batch_offset(src0, batch, ne2);
+        char * C = (char *) dst->data + ggml_batch_offset(dst, batch, ne2);
+        for (int64_t g0 = 0; g0 < MG; g0 += MGB) {
+            const int64_t ng = std::min(MGB, MG - g0);
+            const int64_t last = std::min(end, first + ng * NT);
+            for (int64_t unit = std::max(begin, first); unit < last; ++unit) {
+                const int64_t n = (unit - first) / ng;
+                const int64_t g = g0 + (unit - first) % ng;
+                const int64_t m0 = g * M / MG;
+                const int64_t m1 = (g + 1) * M / MG;
+                const int64_t row = (batch * M + m0) * KB;
+                q8_0_rows_kernels[m1 - m0 - 1](KB, A + row, R + row, B + n * tile_col_size,
+                    (float *) (C + m0 * dst->nb[1]) + n * TILE_N, ldc);
+            }
+            first += ng * NT;
+        }
+    }
 }
 
 // NB: mixed dtype gemm with Advanced Matrix Extensions (Intel AMX)
@@ -2370,6 +2504,11 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
                 }
             });
         });
+        return;
+    }
+
+    if (TYPE == GGML_TYPE_Q8_0 && q8_0_rows_enabled()) {
+        ggml_backend_amx_mul_mat_q8_0_rows(params, dst);
         return;
     }
 
