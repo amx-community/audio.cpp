@@ -29,6 +29,7 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <exception>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -61,6 +62,9 @@ using Clock = std::chrono::steady_clock;
 namespace binding = modules::binding;
 
 constexpr int64_t kInitialGeneratedStepCacheFrames = 128;
+// K/V rows of all lanes together that a batch may leave for the next one, 0.22 MiB each for the 1.7B models. A larger
+// cache is given back when the batch ends, so one long utterance does not pin its memory.
+constexpr int64_t kRetainedBatchCacheRows = 2560;
 constexpr size_t kTalkerWeightContextBytes = 64ull * 1024ull * 1024ull;
 
 struct GgmlContextDeleter {
@@ -1028,6 +1032,10 @@ public:
         return *code_predictor_constants_;
     }
 
+    core::BackendType backend_type() const noexcept {
+        return backend_type_;
+    }
+
     size_t graph_arena_bytes() const noexcept {
         return graph_arena_bytes_;
     }
@@ -1862,6 +1870,493 @@ private:
     engine::sampling::HfSamplerScratch sampling_scratch_;
 };
 
+// Batched generation: several sequences share every pass over the weights of the talker and of the code predictor.
+// A lane is one of those sequences. It has its own cache rows, position, attention mask, sampler state and random
+// stream, so its codes do not depend on its neighbours; a lane that ends takes the next item at once.
+
+struct TalkerBatchLane {
+    size_t item = 0;
+    bool active = false;
+    bool sampled = false;  // the first code of the current frame
+    Qwen3TTSGenerationOptions options;
+    PromptEmbeddingState state;
+    int64_t prompt_steps = 0;
+    std::mt19937 rng;
+    uint64_t sample_call_index = 0;
+    std::vector<int32_t> first_codes;
+    Qwen3SpeechCodes generated;
+    std::vector<float> logits;
+    std::vector<float> hidden;
+    Qwen3TalkerFrameCodes frame;
+    engine::sampling::HfSamplerScratch scratch;
+    std::vector<float> codebook_logits;
+    std::exception_ptr error;  // ends this sequence at the next frame
+
+    // Cache rows after the frames generated so far.
+    int64_t cache_steps() const noexcept { return prompt_steps + generated.frames; }
+};
+
+int32_t sample_lane(
+    TalkerBatchLane & lane,
+    const std::vector<float> & logits,
+    bool do_sample,
+    int top_k,
+    float top_p,
+    float temperature,
+    const engine::sampling::TorchCudaSamplingPolicy & policy) {
+    return do_sample
+        ? sample_index(
+            logits, top_k, top_p, temperature, lane.rng, policy, lane.options.seed, lane.sample_call_index++, lane.scratch)
+        : argmax_index(logits);
+}
+
+// The host work of a frame, with the threads of the graphs. An exception belongs to the lane that threw it and must
+// not end the others.
+template <typename Body>
+void for_each_active_lane(std::vector<TalkerBatchLane> & lanes, int threads, const Body & body) {
+    const int64_t count = static_cast<int64_t>(lanes.size());
+#pragma omp parallel for schedule(static, 1) num_threads(std::max(1, threads)) if (count > 1)
+    for (int64_t index = 0; index < count; ++index) {
+        auto & lane = lanes[static_cast<size_t>(index)];
+        if (!lane.active || lane.error != nullptr) {
+            continue;
+        }
+        try {
+            body(static_cast<size_t>(index), lane);
+        } catch (...) {
+            lane.error = std::current_exception();
+        }
+    }
+}
+
+class TalkerBatchedStepGraph {
+public:
+    TalkerBatchedStepGraph(
+        std::shared_ptr<const Qwen3TalkerWeightsRuntime> weights,
+        int64_t lanes,
+        int64_t cache_steps)
+        : weights_(std::move(weights)),
+          lanes_(lanes),
+          cache_steps_(cache_steps),
+          valid_steps_(static_cast<size_t>(lanes), 0) {
+        ctx_.reset(ggml_init({weights_->graph_arena_bytes(), nullptr, true}));
+        if (ctx_ == nullptr) {
+            throw std::runtime_error("failed to initialize Qwen3 talker batched step graph context");
+        }
+        const auto & config = weights_->assets().config.talker;
+        const auto & tensor_weights = weights_->weights();
+        core::ModuleBuildContext ctx{ctx_.get(), "qwen3_tts.talker.batched_step"};
+        ctx.elide_identity_reshapes = true;
+        const auto input = core::make_tensor(
+            ctx, GGML_TYPE_F32, core::TensorShape::from_dims({lanes_, 1, config.hidden_size}));
+        const auto positions = core::make_tensor(ctx, GGML_TYPE_I32, core::TensorShape::from_dims({lanes_}));
+        const auto cache_slots = core::make_tensor(ctx, GGML_TYPE_I32, core::TensorShape::from_dims({lanes_}));
+        const auto attention_mask = core::make_tensor(
+            ctx, GGML_TYPE_F16, core::TensorShape::from_dims({lanes_, 1, 1, cache_steps_}));
+        input_ = input.tensor;
+        positions_ = positions.tensor;
+        cache_slots_ = cache_slots.tensor;
+        attention_mask_ = attention_mask.tensor;
+        graph_ = ggml_new_graph_custom(ctx_.get(), 65536, false);
+        auto decoder_config = make_qwen3_decoder_config(
+            config, config.vocab_size, weights_->perf_mode(), weights_->packed_projections());
+        // A copy of the cache per layer and step would grow with the number of lanes.
+        decoder_config.stack.runtime.attention.static_mode = modules::DecoderAttentionMode::FlashGroupedViewKV;
+        runtime::TransformerKVCacheOptions cache_options;
+        cache_options.lazy_import_scratch = true;
+        auto & constants = weights_->talker_constants();
+        constants.begin_graph();
+        auto out = modules::CausalDecoderModule(decoder_config).build_static_cache_tail_batched(
+            ctx,
+            graph_,
+            input,
+            positions,
+            make_qwen3_decoder_weights(constants, tensor_weights.layers, tensor_weights.norm, tensor_weights.codec_head),
+            cache_steps_,
+            attention_mask,
+            cache_slots,
+            nullptr,
+            cache_options);
+        hidden_output_ = out.hidden.tensor;
+        logits_output_ = out.logits.tensor;
+        for (auto * tensor : {input_, positions_, cache_slots_, attention_mask_}) ggml_set_input(tensor);
+        // A step opens only its own cells of the mask. Without the output flag the allocator gives the memory of a long
+        // mask to the nodes after the last attention.
+        ggml_set_output(attention_mask_);
+        for (auto * tensor : {hidden_output_, logits_output_}) {
+            ggml_set_output(tensor);
+            if (tensor->view_src != nullptr) ggml_set_output(tensor->view_src);
+        }
+        // Persistent state must not be recycled between autoregressive steps.
+        for (int64_t layer = 0; layer < config.num_hidden_layers; ++layer) {
+            for (auto * state : {out.cache.key_tensor(static_cast<size_t>(layer)).tensor,
+                                 out.cache.value_tensor(static_cast<size_t>(layer)).tensor}) {
+                ggml_set_input(state);
+                ggml_set_output(state);
+                cache_.push_back(state);
+            }
+        }
+        ggml_build_forward_expand(graph_, logits_output_);
+        constants.finish_graph();
+        constants.ensure_uploaded();
+        graph_allocator_.reset(ggml_gallocr_new(ggml_backend_get_default_buffer_type(weights_->backend())));
+        if (!graph_allocator_ || !ggml_gallocr_reserve(graph_allocator_.get(), graph_) ||
+            !ggml_gallocr_alloc_graph(graph_allocator_.get(), graph_)) {
+            throw std::runtime_error("failed to allocate Qwen3 talker batched step graph");
+        }
+    }
+
+    ~TalkerBatchedStepGraph() {
+        engine::core::release_backend_graph_resources(weights_->backend(), graph_);
+        graph_allocator_.reset();
+    }
+
+    int64_t lanes() const noexcept { return lanes_; }
+    int64_t cache_steps() const noexcept { return cache_steps_; }
+    int64_t cache_rows() const noexcept { return lanes_ * cache_steps_; }
+
+    void import_prefill(int64_t lane, const TalkerPrefillGraph::OutputWithCache & prefill) {
+        std::vector<ggml_tensor *> source;
+        for (size_t layer = 0; layer < prefill.keys.size(); ++layer) {
+            source.push_back(prefill.keys[layer].tensor);
+            source.push_back(prefill.values[layer].tensor);
+        }
+        import_rows(lane, source, 0, prefill.steps);
+    }
+
+    void import_lane(int64_t lane, const TalkerBatchedStepGraph & source, int64_t source_lane) {
+        import_rows(lane, source.cache_, source_lane, source.valid_steps_[static_cast<size_t>(source_lane)]);
+    }
+
+    // `embeddings` holds one row per lane. The result of a lane without a sequence is not used: it repeats row 0.
+    void run(const std::vector<float> & embeddings, std::vector<TalkerBatchLane> & lanes, CachedStepTiming & timing) {
+        const auto & config = weights_->assets().config.talker;
+        if (static_cast<int64_t>(embeddings.size()) != lanes_ * config.hidden_size ||
+            static_cast<int64_t>(lanes.size()) != lanes_) {
+            throw std::runtime_error("Qwen3 talker batched step input size mismatch");
+        }
+        auto timing_start = Clock::now();
+        std::vector<int32_t> positions;
+        std::vector<int32_t> cache_slots;
+        for (int64_t lane = 0; lane < lanes_; ++lane) {
+            auto & valid = valid_steps_[static_cast<size_t>(lane)];
+            const bool active = lanes[static_cast<size_t>(lane)].active;
+            if (!active && valid != 1) {
+                upload_mask(lane, 1);
+                valid = 1;
+            }
+            const int64_t row = active ? valid : 0;
+            if (row >= cache_steps_) {
+                throw std::runtime_error("Qwen3 talker batched step exceeds cache capacity");
+            }
+            positions.push_back(static_cast<int32_t>(row));
+            cache_slots.push_back(static_cast<int32_t>(lane * cache_steps_ + row));
+            if (active) {
+                const ggml_fp16_t visible = ggml_fp32_to_fp16(0.0F);
+                ggml_backend_tensor_set(attention_mask_, &visible,
+                    static_cast<size_t>(lane * cache_steps_ + row) * sizeof(visible), sizeof(visible));
+                ++valid;
+            }
+        }
+        timing.mask_upload_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
+        timing_start = Clock::now();
+        ggml_backend_tensor_set(input_, embeddings.data(), 0, embeddings.size() * sizeof(float));
+        ggml_backend_tensor_set(positions_, positions.data(), 0, positions.size() * sizeof(int32_t));
+        ggml_backend_tensor_set(cache_slots_, cache_slots.data(), 0, cache_slots.size() * sizeof(int32_t));
+        timing.input_upload_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
+        core::set_backend_threads(weights_->backend(), weights_->threads());
+        timing_start = Clock::now();
+        const ggml_status status = engine::core::compute_backend_graph(weights_->backend(), graph_);
+        timing.graph_compute_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
+        if (status != GGML_STATUS_SUCCESS) {
+            throw std::runtime_error("Qwen3 talker batched step graph compute failed");
+        }
+        timing_start = Clock::now();
+        for (size_t lane = 0; lane < lanes.size(); ++lane) {
+            if (!lanes[lane].active) {
+                continue;
+            }
+            read_row(logits_output_, lane, config.vocab_size, lanes[lane].logits);
+            read_row(hidden_output_, lane, config.hidden_size, lanes[lane].hidden);
+        }
+        timing.output_read_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
+    }
+
+private:
+    static void read_row(ggml_tensor * tensor, size_t lane, int64_t width, std::vector<float> & out) {
+        out.resize(static_cast<size_t>(width));
+        const size_t bytes = out.size() * sizeof(float);
+        ggml_backend_tensor_get(tensor, out.data(), lane * bytes, bytes);
+    }
+
+    void import_rows(int64_t lane, const std::vector<ggml_tensor *> & source, int64_t source_lane, int64_t steps) {
+        if (source.size() != cache_.size() || steps <= 0 || steps > cache_steps_) {
+            throw std::runtime_error("Qwen3 talker batched cache import does not fit");
+        }
+        std::vector<uint8_t> rows;
+        for (size_t index = 0; index < cache_.size(); ++index) {
+            // Both sides are contiguous [lane, step, head, head_dim]; rows past `steps` stay masked.
+            rows.resize(static_cast<size_t>(steps) * cache_[index]->nb[2]);
+            if (source[index]->type != cache_[index]->type || source[index]->nb[2] != cache_[index]->nb[2] ||
+                !ggml_is_contiguous(source[index])) {
+                throw std::runtime_error("Qwen3 talker batched cache import layout mismatch");
+            }
+            ggml_backend_tensor_get(
+                source[index], rows.data(), static_cast<size_t>(source_lane) * source[index]->nb[3], rows.size());
+            ggml_backend_tensor_set(
+                cache_[index], rows.data(), static_cast<size_t>(lane) * cache_[index]->nb[3], rows.size());
+        }
+        upload_mask(lane, steps);
+        valid_steps_[static_cast<size_t>(lane)] = steps;
+    }
+
+    void upload_mask(int64_t lane, int64_t visible_steps) {
+        std::vector<ggml_fp16_t> mask(static_cast<size_t>(cache_steps_), ggml_fp32_to_fp16(-INFINITY));
+        std::fill_n(mask.begin(), visible_steps, ggml_fp32_to_fp16(0.0F));
+        const size_t bytes = mask.size() * sizeof(ggml_fp16_t);
+        ggml_backend_tensor_set(attention_mask_, mask.data(), static_cast<size_t>(lane) * bytes, bytes);
+    }
+
+    std::shared_ptr<const Qwen3TalkerWeightsRuntime> weights_;
+    int64_t lanes_ = 0;
+    int64_t cache_steps_ = 0;
+    std::vector<int64_t> valid_steps_;
+    std::unique_ptr<ggml_context, GgmlContextDeleter> ctx_;
+    ggml_tensor * input_ = nullptr;
+    ggml_tensor * positions_ = nullptr;
+    ggml_tensor * cache_slots_ = nullptr;
+    ggml_tensor * attention_mask_ = nullptr;
+    ggml_tensor * hidden_output_ = nullptr;
+    ggml_tensor * logits_output_ = nullptr;
+    std::vector<ggml_tensor *> cache_;  // key and value of every layer
+    ggml_cgraph * graph_ = nullptr;
+    std::unique_ptr<ggml_gallocr, decltype(&ggml_gallocr_free)> graph_allocator_{nullptr, ggml_gallocr_free};
+};
+
+// CodePredictorGraph for several lanes. All of them are at the same codebook, so only the cache rows differ.
+class CodePredictorBatchedGraph {
+public:
+    CodePredictorBatchedGraph(std::shared_ptr<const Qwen3TalkerWeightsRuntime> weights, int64_t lanes)
+        : weights_(std::move(weights)),
+          lanes_(lanes),
+          code_groups_(weights_->assets().config.talker.num_code_groups) {
+        if (code_groups_ <= 1) {
+            throw std::runtime_error("Qwen3 code predictor requires multiple code groups");
+        }
+        ctx_.reset(ggml_init({weights_->graph_arena_bytes(), nullptr, true}));
+        if (ctx_ == nullptr) {
+            throw std::runtime_error("failed to initialize Qwen3 batched code predictor graph context");
+        }
+        const auto & config = weights_->assets().config.code_predictor;
+        core::ModuleBuildContext ctx{ctx_.get(), "qwen3_tts.talker.batched_code_predictor"};
+        ctx.elide_identity_reshapes = true;
+        const auto cache_shape = core::TensorShape::from_dims(
+            {lanes_, code_groups_, config.num_key_value_heads, attention_head_dim(config)});
+        for (int64_t layer = 0; layer < config.num_hidden_layers; ++layer) {
+            cache_keys_.push_back(core::make_tensor(ctx, GGML_TYPE_F32, cache_shape));
+            cache_values_.push_back(core::make_tensor(ctx, GGML_TYPE_F32, cache_shape));
+        }
+        auto & constants = weights_->code_predictor_constants();
+        constants.begin_graph();
+        passes_.push_back(build_prefill(ctx, constants));
+        for (int64_t group = 1; group < code_groups_ - 1; ++group) {
+            passes_.push_back(build_step(ctx, constants, group));
+        }
+        constants.finish_graph();
+        constants.ensure_uploaded();
+        buffer_ = ggml_backend_alloc_ctx_tensors(ctx_.get(), weights_->backend());
+        if (buffer_ == nullptr) {
+            throw std::runtime_error("failed to allocate Qwen3 batched code predictor graph");
+        }
+        // Each graph represents one codebook position; these inputs never change.
+        const int32_t prefill_positions[2] = {0, 1};
+        ggml_backend_tensor_set(passes_.front().positions, prefill_positions, 0, sizeof(prefill_positions));
+        if (passes_.front().attention_mask != nullptr) {
+            const auto mask = modules::causal_prefill_mask_values(lanes_, 2);
+            ggml_backend_tensor_set(passes_.front().attention_mask, mask.data(), 0, mask.size() * sizeof(ggml_fp16_t));
+        }
+        for (size_t index = 1; index < passes_.size(); ++index) {
+            const auto & pass = passes_[index];
+            const int32_t position = static_cast<int32_t>(index + 1);
+            std::vector<int32_t> cache_slots;
+            std::vector<ggml_fp16_t> mask(static_cast<size_t>(lanes_ * code_groups_), ggml_fp32_to_fp16(-INFINITY));
+            for (int64_t lane = 0; lane < lanes_; ++lane) {
+                cache_slots.push_back(static_cast<int32_t>(lane * code_groups_) + position);
+                std::fill_n(mask.begin() + static_cast<std::ptrdiff_t>(lane * code_groups_), position + 1, ggml_fp32_to_fp16(0.0F));
+            }
+            ggml_backend_tensor_set(pass.positions, &position, 0, sizeof(position));
+            ggml_backend_tensor_set(pass.cache_slots, cache_slots.data(), 0, cache_slots.size() * sizeof(int32_t));
+            ggml_backend_tensor_set(pass.attention_mask, mask.data(), 0, mask.size() * sizeof(ggml_fp16_t));
+        }
+    }
+
+    ~CodePredictorBatchedGraph() {
+        for (auto & pass : passes_) {
+            engine::core::release_backend_graph_resources(weights_->backend(), pass.graph);
+        }
+        if (buffer_ != nullptr) {
+            ggml_backend_buffer_free(buffer_);
+        }
+    }
+
+    int64_t lanes() const noexcept { return lanes_; }
+
+    // Completes `frame` of every active lane, whose first code is there already.
+    void generate(std::vector<TalkerBatchLane> & lanes, CodePredictorTiming & timing) {
+        const auto & tensor_weights = weights_->weights();
+        const int64_t width = weights_->assets().config.talker.hidden_size;
+        const int64_t vocab_size = weights_->assets().config.code_predictor.vocab_size;
+        std::vector<float> input(static_cast<size_t>(lanes_ * 2 * width), 0.0F);
+        for_each_active_lane(lanes, weights_->threads(), [&](size_t index, TalkerBatchLane & lane) {
+            const auto row = lookup_rows(tensor_weights.codec_embedding, width, {lane.frame.codes.front()});
+            auto * rows = input.data() + static_cast<int64_t>(index) * 2 * width;
+            std::copy(lane.hidden.begin(), lane.hidden.end(), rows);
+            std::copy(row.begin(), row.end(), rows + width);
+        });
+        for (size_t group = 0; group < passes_.size(); ++group) {
+            const auto & pass = passes_[group];
+            auto timing_start = Clock::now();
+            ggml_backend_tensor_set(pass.input, input.data(), 0, ggml_nbytes(pass.input));
+            timing.input_upload_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
+            core::set_backend_threads(weights_->backend(), weights_->threads());
+            timing_start = Clock::now();
+            const ggml_status status = engine::core::compute_backend_graph(weights_->backend(), pass.graph);
+            timing.graph_compute_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
+            if (status != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error("Qwen3 batched code predictor graph compute failed");
+            }
+            for_each_active_lane(lanes, weights_->threads(), [&](size_t index, TalkerBatchLane & lane) {
+                auto & logits = lane.codebook_logits;
+                logits.resize(static_cast<size_t>(vocab_size));
+                ggml_backend_tensor_get(
+                    pass.logits, logits.data(), index * logits.size() * sizeof(float), logits.size() * sizeof(float));
+                const auto & options = lane.options;
+                const int32_t code = sample_lane(
+                    lane, logits, options.subtalker_do_sample, options.subtalker_top_k, options.subtalker_top_p,
+                    options.subtalker_temperature, weights_->sampling_policy());
+                lane.frame.codes.push_back(code);
+                if (group + 1 < passes_.size()) {
+                    const auto row = lookup_rows(tensor_weights.code_predictor_embeddings.at(group), width, {code});
+                    std::copy(row.begin(), row.end(), input.begin() + static_cast<std::ptrdiff_t>(index) * width);
+                }
+            });
+        }
+    }
+
+private:
+    struct Pass {
+        ggml_tensor * input = nullptr;
+        ggml_tensor * positions = nullptr;
+        ggml_tensor * cache_slots = nullptr;
+        ggml_tensor * attention_mask = nullptr;
+        ggml_tensor * logits = nullptr;
+        ggml_cgraph * graph = nullptr;
+    };
+
+    modules::CausalDecoderConfig decoder_config() const {
+        const auto & config = weights_->assets().config.code_predictor;
+        auto out = make_qwen3_decoder_config(
+            config, config.vocab_size, weights_->perf_mode(), weights_->packed_projections());
+        out.stack.runtime.attention.static_mode = modules::DecoderAttentionMode::FlashGroupedViewKV;
+        return out;
+    }
+
+    core::TensorValue make_input(core::ModuleBuildContext & ctx, core::ConstantTensorCache & constants, Pass & pass, int64_t steps) const {
+        const auto & root_config = weights_->assets().config;
+        const auto input = core::make_tensor(
+            ctx, GGML_TYPE_F32, core::TensorShape::from_dims({lanes_, steps, root_config.talker.hidden_size}));
+        pass.input = input.tensor;
+        return project_code_predictor_input(ctx, input, weights_->weights(), root_config, constants);
+    }
+
+    static void finish(Pass & pass, ggml_tensor * logits) {
+        pass.logits = logits;
+        ggml_set_output(logits);
+        ggml_build_forward_expand(pass.graph, logits);
+    }
+
+    // Hidden state and first code: rows 0 and 1 of every lane.
+    Pass build_prefill(core::ModuleBuildContext & ctx, core::ConstantTensorCache & constants) const {
+        const auto & config = weights_->assets().config.code_predictor;
+        const auto & tensor_weights = weights_->weights().code_predictor;
+        Pass pass;
+        const auto x = make_input(ctx, constants, pass, 2);
+        const auto positions = core::make_tensor(ctx, GGML_TYPE_I32, core::TensorShape::from_dims({2}));
+        pass.positions = positions.tensor;
+        std::optional<core::TensorValue> attention_mask;
+        if (weights_->perf_mode() == Qwen3TTSPerfMode::FlashAttention) {
+            attention_mask = core::make_tensor(ctx, GGML_TYPE_F16, core::TensorShape::from_dims({lanes_, 1, 2, 2}));
+            pass.attention_mask = attention_mask->tensor;
+        }
+        pass.graph = ggml_new_graph_custom(ctx.ggml, 8192, false);
+        const auto out = modules::CausalDecoderModule(decoder_config()).build(
+            ctx,
+            x,
+            positions,
+            make_qwen3_decoder_weights(constants, tensor_weights.layers, tensor_weights.norm, tensor_weights.lm_heads.front()),
+            std::nullopt,
+            attention_mask);
+        for (size_t layer = 0; layer < cache_keys_.size(); ++layer) {
+            const auto & state = out.state.layers.at(layer);
+            if (!state.key.has_value() || !state.value.has_value()) {
+                throw std::runtime_error("Qwen3 code predictor prefill decoder did not return K/V state");
+            }
+            for (const auto & [source, cache] : {std::pair{state.key->tensor, cache_keys_[layer].tensor},
+                                                std::pair{state.value->tensor, cache_values_[layer].tensor}}) {
+                auto * rows = ggml_view_4d(ctx.ggml, cache, attention_head_dim(config), config.num_key_value_heads, 2, lanes_,
+                    cache->nb[1], cache->nb[2], cache->nb[3], 0);
+                ggml_build_forward_expand(pass.graph, ggml_cpy(ctx.ggml, source, rows));
+            }
+        }
+        finish(pass, out.logits.tensor);
+        return pass;
+    }
+
+    Pass build_step(core::ModuleBuildContext & ctx, core::ConstantTensorCache & constants, int64_t group) const {
+        const auto & config = weights_->assets().config.code_predictor;
+        const auto & tensor_weights = weights_->weights().code_predictor;
+        Pass pass;
+        auto x = make_input(ctx, constants, pass, 1);
+        const auto positions = core::make_tensor(ctx, GGML_TYPE_I32, core::TensorShape::from_dims({1}));
+        const auto cache_slots = core::make_tensor(ctx, GGML_TYPE_I32, core::TensorShape::from_dims({lanes_}));
+        const auto attention_mask = core::make_tensor(
+            ctx, GGML_TYPE_F16, core::TensorShape::from_dims({lanes_, 1, 1, code_groups_}));
+        pass.positions = positions.tensor;
+        pass.cache_slots = cache_slots.tensor;
+        pass.attention_mask = attention_mask.tensor;
+        pass.graph = ggml_new_graph_custom(ctx.ggml, 8192, false);
+        const modules::DecoderLayerModule layer_module(
+            modules::decoder_layer_config_from_stack(decoder_config().stack));
+        for (size_t layer = 0; layer < cache_keys_.size(); ++layer) {
+            x = layer_module.build_with_static_cache_tail_batched(
+                ctx,
+                pass.graph,
+                x,
+                positions,
+                make_qwen3_decoder_layer_weights(constants, tensor_weights.layers[layer]),
+                cache_keys_[layer],
+                cache_values_[layer],
+                cache_slots,
+                attention_mask).output;
+        }
+        x = modules::RMSNormModule({config.hidden_size, config.rms_norm_eps, true, false})
+                .build(ctx, x, binding::norm_data(constants, tensor_weights.norm));
+        const auto logits = modules::LinearModule(binding::linear_config(config.hidden_size, config.vocab_size, false))
+                                .build(ctx, x, binding::linear_data(constants, tensor_weights.lm_heads.at(static_cast<size_t>(group))));
+        finish(pass, logits.tensor);
+        return pass;
+    }
+
+    std::shared_ptr<const Qwen3TalkerWeightsRuntime> weights_;
+    int64_t lanes_ = 0;
+    int64_t code_groups_ = 0;
+    std::unique_ptr<ggml_context, GgmlContextDeleter> ctx_;
+    std::vector<core::TensorValue> cache_keys_;
+    std::vector<core::TensorValue> cache_values_;
+    std::vector<Pass> passes_;
+    ggml_backend_buffer_t buffer_ = nullptr;
+};
+
 class Qwen3TalkerStepRuntime::Impl {
 public:
     Impl(
@@ -1894,13 +2389,7 @@ public:
         if (!cached_prompt_state_.has_value() ||
             !cached_prompt_prefill_.has_value() ||
             !talker_prefill_equal(*cached_prompt_prefill_, request)) {
-            if (!text_projection_) {
-                text_projection_ = std::make_unique<Qwen3TalkerTextProjectionGraph>(
-                    weights_->backend(), weights_->threads(), weights_->weights(), weights_->assets().config.talker,
-                    weights_->bf16_activations());
-            }
-            cached_prompt_state_ = build_prompt_state(
-                request, weights_->assets().config, weights_->weights(), text_projection_.get());
+            cached_prompt_state_ = make_prompt_state(request);
             cached_prompt_prefill_ = request;
             cached_prefill_output_.reset();
         }
@@ -2067,10 +2556,311 @@ public:
     int64_t release_cached_step_graph() {
         const int64_t released_steps = cached_step_graph_ != nullptr ? cached_step_graph_->cache_steps() : 0;
         cached_step_graph_.reset();
+        batched_step_graph_.reset();
         return released_steps;
     }
 
+    // An aligned K/V capacity changes the rounding of generate(), which the lanes would not follow.
+    bool supports_batch() const noexcept {
+        return weights_->backend_type() == core::BackendType::Cpu && !weights_->bf16_activations() &&
+            !weights_->optimized_kv_cache_write() && weights_->kv_cache_type() == GGML_TYPE_F32 &&
+            weights_->talker_kv_cache_alignment() == 1;
+    }
+
+    int64_t retained_batch_cache_rows() const noexcept {
+        return batched_step_graph_ != nullptr ? batched_step_graph_->cache_rows() : 0;
+    }
+
+    // Per lane the same steps in the same order as generate(): processors, sampling with the lane's own random stream,
+    // EOS, the dropped last frame of a length-limited sequence, trailing text.
+    void generate_batch(int64_t max_lanes, const Qwen3TalkerBatchCallbacks & callbacks) {
+        const auto total_start = Clock::now();
+        if (max_lanes <= 0) {
+            throw std::runtime_error("Qwen3 talker batch requires at least one lane");
+        }
+        if (!supports_batch()) {
+            throw std::runtime_error("Qwen3 talker batch requires the CPU backend, f32 activations and standard f32 KV caches without alignment");
+        }
+        const auto & config = weights_->assets().config.talker;
+        // The prefill graph is shared with generate(), whose cached output borrows its rows.
+        cached_prefill_output_.reset();
+        // Also when a callback throws or the run is cancelled.
+        struct CacheLimit {
+            Impl & runtime;
+            ~CacheLimit() {
+                if (runtime.retained_batch_cache_rows() > kRetainedBatchCacheRows) {
+                    runtime.batched_step_graph_.reset();
+                }
+            }
+        } cache_limit{*this};
+        std::vector<TalkerBatchLane> lanes(static_cast<size_t>(max_lanes));
+        BatchTiming timing;
+        size_t items = 0;
+        bool exhausted = false;
+        const auto active_lanes = [&] {
+            return std::count_if(lanes.begin(), lanes.end(), [](const TalkerBatchLane & lane) { return lane.active; });
+        };
+        while (true) {
+            // Lanes that ended take the next items and join the same frame.
+            while (true) {
+                for (auto & lane : lanes) {
+                    if (lane.active && callbacks.abandoned && callbacks.abandoned(lane.item)) {
+                        lane.active = false;
+                    }
+                }
+                for (size_t index = 0; index < lanes.size() && !exhausted; ++index) {
+                    while (!lanes[index].active && !exhausted) {
+                        auto item = callbacks.next();
+                        if (!item.has_value()) {
+                            exhausted = true;
+                            break;
+                        }
+                        start_batch_lane(lanes, index, items++, std::move(*item), callbacks, timing);
+                    }
+                }
+                const auto start = Clock::now();
+                for_each_active_lane(lanes, weights_->threads(), [&](size_t, TalkerBatchLane & lane) {
+                    if (!lane.sampled) {
+                        sample_first_code(lane);
+                    }
+                });
+                timing.processor_ms += engine::debug::elapsed_ms(start, Clock::now());
+                bool ended = false;
+                for (auto & lane : lanes) {
+                    if (!lane.active || lane.sampled) {
+                        continue;
+                    }
+                    ended = true;
+                    lane.active = false;
+                    timing.frames += lane.generated.frames;
+                    if (lane.error != nullptr) {
+                        callbacks.failed(lane.item, std::exchange(lane.error, nullptr));
+                    } else {
+                        callbacks.done(lane.item, std::move(lane.generated));
+                    }
+                }
+                if (!ended || exhausted) {
+                    break;
+                }
+            }
+            const int64_t active = active_lanes();
+            if (active == 0) {
+                break;
+            }
+            // Idle lanes cost as much as busy ones. Two is the least: the graphs of a single lane round differently.
+            const int64_t needed = std::max<int64_t>(active, 2);
+            if (exhausted && static_cast<int64_t>(lanes.size()) >= 2 * needed) {
+                compact_batch_lanes(lanes, needed, timing);
+            }
+            generate_batch_frame(lanes, config, timing);
+        }
+        const int64_t cache_steps = batched_step_graph_ != nullptr ? batched_step_graph_->cache_steps() : 0;
+        debug::timing_log_scalar("qwen3_tts.talker.batch.lanes", max_lanes);
+        debug::timing_log_scalar("qwen3_tts.talker.batch.items", static_cast<int64_t>(items));
+        debug::timing_log_scalar("qwen3_tts.talker.batch.frames", timing.frames);
+        debug::timing_log_scalar("qwen3_tts.talker.batch.steps", timing.steps);
+        debug::timing_log_scalar("qwen3_tts.talker.batch.lane_steps", timing.lane_steps);
+        debug::timing_log_scalar("qwen3_tts.talker.batch.compactions", timing.compactions);
+        debug::timing_log_scalar("qwen3_tts.talker.batch.cache_steps", cache_steps);
+        debug::timing_log_scalar("qwen3_tts.talker.batch.graph_build_ms", timing.graph_build_ms);
+        debug::timing_log_scalar("qwen3_tts.talker.batch.prefill_ms", timing.prefill_ms);
+        debug::timing_log_scalar("qwen3_tts.talker.batch.processor_ms", timing.processor_ms);
+        debug::timing_log_scalar("qwen3_tts.talker.batch.code_predictor_ms", timing.code_predictor_ms);
+        debug::timing_log_scalar("qwen3_tts.talker.batch.code_predictor.graph.compute_ms", timing.code_predictor.graph_compute_ms);
+        debug::timing_log_scalar("qwen3_tts.talker.batch.frame_embed_ms", timing.frame_embed_ms);
+        debug::timing_log_scalar("qwen3_tts.talker.batch.step_ms", timing.step_ms);
+        debug::timing_log_scalar("qwen3_tts.talker.batch.step.graph.compute_ms", timing.step.graph_compute_ms);
+        // Includes what the callbacks did, such as decoding a finished item to audio.
+        debug::timing_log_scalar("qwen3_tts.talker.batch.total_ms", engine::debug::elapsed_ms(total_start, Clock::now()));
+    }
+
 private:
+    struct BatchTiming {
+        int64_t frames = 0;
+        int64_t steps = 0;
+        int64_t lane_steps = 0;
+        int64_t compactions = 0;
+        double graph_build_ms = 0.0;
+        double prefill_ms = 0.0;
+        double processor_ms = 0.0;
+        double code_predictor_ms = 0.0;
+        double frame_embed_ms = 0.0;
+        double step_ms = 0.0;
+        CodePredictorTiming code_predictor;
+        CachedStepTiming step;
+    };
+
+    PromptEmbeddingState make_prompt_state(const Qwen3TalkerPrefill & request) {
+        if (!text_projection_) {
+            text_projection_ = std::make_unique<Qwen3TalkerTextProjectionGraph>(
+                weights_->backend(), weights_->threads(), weights_->weights(), weights_->assets().config.talker,
+                weights_->bf16_activations());
+        }
+        return build_prompt_state(request, weights_->assets().config, weights_->weights(), text_projection_.get());
+    }
+
+    // Prefills `item` into an idle lane. An item the talker cannot take is reported and leaves the lane idle.
+    void start_batch_lane(
+        std::vector<TalkerBatchLane> & lanes,
+        size_t index,
+        size_t item_index,
+        Qwen3TalkerBatchItem item,
+        const Qwen3TalkerBatchCallbacks & callbacks,
+        BatchTiming & timing) {
+        const auto start = Clock::now();
+        auto & lane = lanes[index];
+        try {
+            if (item.options.max_new_tokens <= 0 || item.options.max_new_tokens > generation_capacity_) {
+                throw std::runtime_error("Qwen3 talker generation token count exceeds capacity");
+            }
+            lane.state = make_prompt_state(item.prefill);
+            lane.prompt_steps = static_cast<int64_t>(lane.state.prompt.size()) / weights_->assets().config.talker.hidden_size;
+            if (lane.prompt_steps <= 0 || lane.prompt_steps > prompt_capacity_) {
+                throw std::runtime_error("Qwen3 talker prompt exceeds step runtime capacity");
+            }
+        } catch (const std::exception &) {
+            callbacks.failed(item_index, std::current_exception());
+            return;
+        }
+        lane.item = item_index;
+        lane.options = item.options;
+        lane.rng.seed(item.options.seed);
+        lane.sample_call_index = 0;
+        lane.first_codes.clear();
+        lane.generated = {};
+        lane.generated.code_groups = weights_->assets().config.talker.num_code_groups;
+        lane.sampled = false;
+        lane.error = nullptr;
+        auto prefill = run_prefill_embeddings_with_state(lane.state.prompt, lane.prompt_steps);
+        ensure_batch_graphs(lanes, lane.prompt_steps + 1, lane.prompt_steps, lane.options.max_new_tokens, timing);
+        batched_step_graph_->import_prefill(static_cast<int64_t>(index), prefill);
+        lane.logits = std::move(prefill.result.logits.values);
+        lane.hidden = std::move(prefill.result.last_hidden.values);
+        lane.state.prompt = {};
+        lane.active = true;
+        timing.prefill_ms += engine::debug::elapsed_ms(start, Clock::now());
+    }
+
+    // Makes room for `required` rows per lane. The cache grows as in generate(), and the active lanes move with it.
+    void ensure_batch_graphs(
+        const std::vector<TalkerBatchLane> & lanes,
+        int64_t required,
+        int64_t prompt_steps,
+        int64_t max_new_tokens,
+        BatchTiming & timing) {
+        const auto start = Clock::now();
+        const int64_t lane_count = static_cast<int64_t>(lanes.size());
+        if (batched_code_predictor_ == nullptr || batched_code_predictor_->lanes() != lane_count) {
+            batched_code_predictor_.reset();
+            batched_code_predictor_ = std::make_unique<CodePredictorBatchedGraph>(weights_, lane_count);
+        }
+        const bool same_lanes = batched_step_graph_ != nullptr && batched_step_graph_->lanes() == lane_count;
+        if (!same_lanes || batched_step_graph_->cache_steps() < required) {
+            int64_t longest_prompt = prompt_steps;
+            int64_t limit = prompt_steps + max_new_tokens;
+            bool any_active = false;
+            for (const auto & lane : lanes) {
+                if (lane.active) {
+                    any_active = true;
+                    longest_prompt = std::max(longest_prompt, lane.prompt_steps);
+                    limit = std::max(limit, lane.prompt_steps + lane.options.max_new_tokens);
+                }
+            }
+            const int64_t generated = any_active ? batched_step_graph_->cache_steps() - longest_prompt : 0;
+            const int64_t cache_steps = std::min(limit, std::max(
+                required, longest_prompt + std::max(kInitialGeneratedStepCacheFrames, 2 * generated)));
+            auto previous = std::move(batched_step_graph_);
+            if (!any_active) {
+                previous.reset();
+            }
+            batched_step_graph_ = std::make_unique<TalkerBatchedStepGraph>(weights_, lane_count, cache_steps);
+            for (size_t lane = 0; lane < lanes.size(); ++lane) {
+                if (lanes[lane].active) {
+                    batched_step_graph_->import_lane(static_cast<int64_t>(lane), *previous, static_cast<int64_t>(lane));
+                }
+            }
+        }
+        timing.graph_build_ms += engine::debug::elapsed_ms(start, Clock::now());
+    }
+
+    // Moves the active lanes to the front and goes on with `count` of them.
+    void compact_batch_lanes(std::vector<TalkerBatchLane> & lanes, int64_t count, BatchTiming & timing) {
+        const auto start = Clock::now();
+        const auto previous = std::move(batched_step_graph_);
+        batched_step_graph_ = std::make_unique<TalkerBatchedStepGraph>(weights_, count, previous->cache_steps());
+        std::vector<TalkerBatchLane> kept;
+        for (size_t lane = 0; lane < lanes.size(); ++lane) {
+            if (lanes[lane].active) {
+                batched_step_graph_->import_lane(
+                    static_cast<int64_t>(kept.size()), *previous, static_cast<int64_t>(lane));
+                kept.push_back(std::move(lanes[lane]));
+            }
+        }
+        kept.resize(static_cast<size_t>(count));
+        lanes = std::move(kept);
+        batched_code_predictor_.reset();
+        batched_code_predictor_ = std::make_unique<CodePredictorBatchedGraph>(weights_, count);
+        ++timing.compactions;
+        timing.graph_build_ms += engine::debug::elapsed_ms(start, Clock::now());
+    }
+
+    // The first code of the next frame. Leaves `sampled` unset when the sequence has ended.
+    void sample_first_code(TalkerBatchLane & lane) {
+        const auto & config = weights_->assets().config.talker;
+        const int64_t step = lane.generated.frames;
+        auto logits = lane.logits;
+        apply_main_talker_processors(
+            logits, config, lane.first_codes, step, lane.options.repetition_penalty, lane.scratch);
+        const int32_t code = sample_lane(
+            lane, logits, lane.options.do_sample, lane.options.top_k, lane.options.top_p, lane.options.temperature,
+            weights_->sampling_policy());
+        // A length-limited sequence drops its last frame.
+        if (code == config.codec_eos_token_id || step + 1 >= lane.options.max_new_tokens) {
+            return;
+        }
+        lane.first_codes.push_back(code);
+        lane.frame.codes.assign(1, code);
+        lane.sampled = true;
+    }
+
+    // The other codes of the frame for every active lane, then one talker step.
+    void generate_batch_frame(std::vector<TalkerBatchLane> & lanes, const Qwen3TTSTalkerConfig & config, BatchTiming & timing) {
+        auto start = Clock::now();
+        batched_code_predictor_->generate(lanes, timing.code_predictor);
+        timing.code_predictor_ms += engine::debug::elapsed_ms(start, Clock::now());
+        start = Clock::now();
+        std::vector<float> embeddings(lanes.size() * static_cast<size_t>(config.hidden_size), 0.0F);
+        for_each_active_lane(lanes, weights_->threads(), [&](size_t index, TalkerBatchLane & lane) {
+            const int64_t step = lane.generated.frames;
+            const int64_t trailing_rows = static_cast<int64_t>(lane.state.trailing_text.size()) / config.hidden_size;
+            const auto text_hidden = step < trailing_rows
+                ? row_at(lane.state.trailing_text, step, config.hidden_size)
+                : lane.state.tts_pad;
+            const auto embedding = frame_embedding(lane.frame, text_hidden, weights_->weights(), config);
+            std::copy(embedding.begin(), embedding.end(),
+                embeddings.begin() + static_cast<std::ptrdiff_t>(index * static_cast<size_t>(config.hidden_size)));
+            lane.generated.codes.insert(lane.generated.codes.end(), lane.frame.codes.begin(), lane.frame.codes.end());
+        });
+        const TalkerBatchLane * longest = nullptr;
+        for (auto & lane : lanes) {
+            if (!lane.active) {
+                continue;
+            }
+            ++lane.generated.frames;
+            lane.sampled = false;
+            if (longest == nullptr || lane.cache_steps() > longest->cache_steps()) {
+                longest = &lane;
+            }
+        }
+        timing.frame_embed_ms += engine::debug::elapsed_ms(start, Clock::now());
+        ensure_batch_graphs(lanes, longest->cache_steps(), longest->prompt_steps, longest->options.max_new_tokens, timing);
+        start = Clock::now();
+        batched_step_graph_->run(embeddings, lanes, timing.step);
+        timing.step_ms += engine::debug::elapsed_ms(start, Clock::now());
+        ++timing.steps;
+        timing.lane_steps += static_cast<int64_t>(lanes.size());
+    }
+
     TalkerPrefillGraph::OutputWithCache run_prefill_embeddings_with_state(
         const std::vector<float> & embeddings,
         int64_t prompt_steps) {
@@ -2097,6 +2887,8 @@ private:
     std::unique_ptr<TalkerPrefillGraph> graph_;
     std::unique_ptr<TalkerCachedStepGraph> cached_step_graph_;
     std::unique_ptr<CodePredictorGraph> code_predictor_graph_;
+    std::unique_ptr<TalkerBatchedStepGraph> batched_step_graph_;
+    std::unique_ptr<CodePredictorBatchedGraph> batched_code_predictor_;
     std::optional<Qwen3TalkerPrefill> cached_prompt_prefill_;
     std::optional<PromptEmbeddingState> cached_prompt_state_;
     std::unique_ptr<Qwen3TalkerTextProjectionGraph> text_projection_;
@@ -2118,6 +2910,18 @@ Qwen3TalkerCodes Qwen3TalkerStepRuntime::generate(
     float repetition_penalty,
     const std::function<void(const std::vector<int32_t> &)> & on_frame) {
     return impl_->generate(prefill, options, repetition_penalty, on_frame);
+}
+
+bool Qwen3TalkerStepRuntime::supports_batch() const noexcept {
+    return impl_->supports_batch();
+}
+
+int64_t Qwen3TalkerStepRuntime::retained_batch_cache_rows() const noexcept {
+    return impl_->retained_batch_cache_rows();
+}
+
+void Qwen3TalkerStepRuntime::generate_batch(int64_t lanes, const Qwen3TalkerBatchCallbacks & callbacks) {
+    impl_->generate_batch(lanes, callbacks);
 }
 
 int64_t Qwen3TalkerStepRuntime::release_cached_step_graph() {

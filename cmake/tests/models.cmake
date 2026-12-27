@@ -1564,6 +1564,8 @@ endif()
 # qwen3_tts
 if (qwen3_tts IN_LIST AUDIOCPP_LINKED_MODELS)
     add_engine_test_target(qwen3_tts_decoder_streaming_test tests/qwen3_tts/test_speech_decoder_streaming.cpp)
+    # generate_batch() against generate() on a small talker with generated weights
+    add_engine_test(qwen3_tts_talker_batch_test tests/qwen3_tts/test_talker_batch.cpp)
 endif()
 
 # realtime_reuse

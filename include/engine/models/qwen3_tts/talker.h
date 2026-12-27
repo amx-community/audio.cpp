@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -44,6 +45,19 @@ void validate_qwen3_talker_voice_clone_prefill(
     const Qwen3TalkerPrefill & prefill,
     int64_t hidden_size);
 
+struct Qwen3TalkerBatchItem {
+    Qwen3TalkerPrefill prefill;
+    Qwen3TTSGenerationOptions options;
+};
+
+// Items are numbered in the order next() returns them, and end in any order. Exceptions of the callbacks stop the batch.
+struct Qwen3TalkerBatchCallbacks {
+    std::function<std::optional<Qwen3TalkerBatchItem>()> next;  // no value: no more items
+    std::function<void(size_t, Qwen3SpeechCodes)> done;
+    std::function<void(size_t, std::exception_ptr)> failed;  // only this item; the others go on
+    std::function<bool(size_t)> abandoned;  // optional: true ends an item that is no longer needed, without a report
+};
+
 class Qwen3TalkerWeightsRuntime;
 class Qwen3TalkerStepRuntime;
 
@@ -58,6 +72,12 @@ public:
         const Qwen3TTSGenerationOptions & options,
         float repetition_penalty = 1.05F,
         const std::function<void(const std::vector<int32_t> &)> & on_frame = {});
+    // Several sequences in every pass over the weights, up to `lanes` at a time. The codes of an item are those of
+    // generate() with its options.repetition_penalty, up to rounding of long K/V caches.
+    bool supports_batch() const noexcept;
+    void generate_batch(int64_t lanes, const Qwen3TalkerBatchCallbacks & callbacks);
+    // Rows of the K/V cache, all lanes together, that the last batch left for the next one.
+    int64_t retained_batch_cache_rows() const noexcept;
     int64_t release_cached_step_graph();
 
 private:
