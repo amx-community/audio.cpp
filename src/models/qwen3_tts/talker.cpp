@@ -2,6 +2,7 @@
 #include "engine/models/qwen3_tts/conditioning.h"
 
 #include "engine/framework/assets/tensor_source.h"
+#include "engine/framework/core/amx.h"
 #include "engine/framework/core/backend.h"
 #include "engine/framework/core/backend_weight_store.h"
 #include "engine/framework/debug/profiler.h"
@@ -231,7 +232,8 @@ modules::CausalDecoderConfig make_qwen3_decoder_config(
     Qwen3TTSPerfMode perf_mode,
     bool packed_projections = false,
     bool optimized_kv_cache_write = false,
-    bool bf16_activations = false) {
+    bool bf16_activations = false,
+    bool cached_kv_in_place = false) {
     modules::CausalDecoderConfig out;
     out.stack.hidden_size = config.hidden_size;
     out.stack.num_attention_heads = config.num_attention_heads;
@@ -266,6 +268,8 @@ modules::CausalDecoderConfig make_qwen3_decoder_config(
     out.stack.runtime.attention.allow_flash_attention = perf_mode != Qwen3TTSPerfMode::Standard;
     if (perf_mode == Qwen3TTSPerfMode::FlashAttention) {
         out.stack.runtime.attention.prefill_mode = modules::DecoderAttentionMode::FlashGroupedViewKV;
+        out.stack.runtime.attention.static_mode = modules::DecoderAttentionMode::FlashGroupedViewKV;
+    } else if (cached_kv_in_place) {
         out.stack.runtime.attention.static_mode = modules::DecoderAttentionMode::FlashGroupedViewKV;
     }
     out.stack.runtime.mlp.mode = packed_projections
@@ -977,6 +981,8 @@ public:
                   engine::sampling::TorchCudaSamplingPolicyFailureMode::StrictCuda)
             : engine::sampling::TorchCudaSamplingPolicy{};
         backend_ = core::init_backend(backend_config);
+        cached_kv_in_place_ = perf_mode_ == Qwen3TTSPerfMode::MixedAttention && core::is_host_backend(backend_) &&
+            core::amx::env_switch("AUDIOCPP_QWEN3_KV_VIEW") != core::amx::Switch::Off;
         weights_ = std::make_shared<Qwen3TalkerWeights>(
             load_talker_weights(*assets_, backend_, backend_type_, kTalkerWeightContextBytes, weight_storage_type, packed_projections_));
         talker_constants_ = std::make_unique<core::ConstantTensorCache>(
@@ -1052,6 +1058,13 @@ public:
         return optimized_kv_cache_write_;
     }
 
+    // Mixed attention copies the whole K/V capacity of every layer into contiguous heads on each cached step. The CPU
+    // flash attention reads K/V rows through their strides, so it gives the same bits on the cache itself.
+    // AUDIOCPP_QWEN3_KV_VIEW=0 keeps the copies.
+    bool cached_kv_in_place() const noexcept {
+        return cached_kv_in_place_;
+    }
+
 private:
     std::shared_ptr<const Qwen3TTSAssets> assets_;
     std::shared_ptr<const Qwen3TalkerWeights> weights_;
@@ -1063,6 +1076,7 @@ private:
     ggml_type kv_cache_type_ = GGML_TYPE_F32;
     bool optimized_kv_cache_write_ = false;
     bool bf16_activations_ = false;
+    bool cached_kv_in_place_ = false;
     ggml_backend_t backend_ = nullptr;
     core::BackendType backend_type_ = core::BackendType::Cpu;
     engine::sampling::TorchCudaSamplingPolicy sampling_policy_;
@@ -1269,7 +1283,7 @@ public:
         constants.begin_graph();
         auto decoder_config = make_qwen3_decoder_config(
             config, config.vocab_size, weights_->perf_mode(), weights_->packed_projections(),
-            weights_->optimized_kv_cache_write(), weights_->bf16_activations());
+            weights_->optimized_kv_cache_write(), weights_->bf16_activations(), weights_->cached_kv_in_place());
         decoder_config.static_cache_type = weights_->kv_cache_type();
         auto decoder_out = modules::CausalDecoderModule(decoder_config)
                                .build_static_cache_tail(
@@ -1744,7 +1758,7 @@ private:
         const auto & step_head = tensor_weights.code_predictor.lm_heads.at(static_cast<size_t>(group));
         const auto decoder_config = make_qwen3_decoder_config(
             config, config.vocab_size, weights_->perf_mode(), weights_->packed_projections(),
-            weights_->optimized_kv_cache_write(), weights_->bf16_activations());
+            weights_->optimized_kv_cache_write(), weights_->bf16_activations(), weights_->cached_kv_in_place());
         const modules::DecoderLayerModule layer_module(
             modules::decoder_layer_config_from_stack(decoder_config.stack));
         for (size_t layer_index = 0; layer_index < tensor_weights.code_predictor.layers.size(); ++layer_index) {
