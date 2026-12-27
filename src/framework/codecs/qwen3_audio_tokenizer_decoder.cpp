@@ -206,12 +206,53 @@ public:
         frames = 0;
     }
 
+    // Element counts of the persistent tensors, in the order save() writes them.
+    std::vector<int64_t> layout() const {
+        std::vector<int64_t> counts;
+        for (const auto & [layer, tensors] : tensors_) {
+            for (const auto & value : tensors) counts.push_back(ggml_nelements(value.tensor));
+        }
+        return counts;
+    }
+
+    std::vector<float> save() const {
+        std::vector<float> values;
+        for (const auto & [layer, tensors] : tensors_) {
+            for (const auto & value : tensors) {
+                const size_t offset = values.size();
+                const auto count = static_cast<size_t>(ggml_nelements(value.tensor));
+                values.resize(offset + count);
+                ggml_backend_tensor_get(value.tensor, values.data() + offset, 0, count * sizeof(float));
+            }
+        }
+        return values;
+    }
+
+    void restore(const std::vector<float> & values, int64_t saved_frames) {
+        size_t offset = 0;
+        for (const auto & [layer, tensors] : tensors_) {
+            for (const auto & value : tensors) {
+                const auto count = static_cast<size_t>(ggml_nelements(value.tensor));
+                ggml_backend_tensor_set(value.tensor, values.data() + offset, 0, count * sizeof(float));
+                offset += count;
+            }
+        }
+        frames = saved_frames;
+    }
+
     int64_t frames = 0;
 
 private:
     ggml_context_ptr ctx_;
     ggml_backend_buffer_ptr buffer_;
     std::map<const void *, std::vector<core::TensorValue>, std::less<const void *>> tensors_;
+};
+
+struct Qwen3SpeechDecoderReferenceState {
+    std::weak_ptr<const Qwen3SpeechTokenizerDecoderWeights> weights;  // identifies the runtime, does not keep it
+    Qwen3SpeechCodes reference;
+    std::vector<int64_t> layout;
+    std::vector<float> values;
 };
 
 namespace {
@@ -1150,32 +1191,62 @@ Qwen3SpeechTokenizerDecoderRuntime::Qwen3SpeechTokenizerDecoderRuntime(
 
 Qwen3SpeechTokenizerDecoderRuntime::~Qwen3SpeechTokenizerDecoderRuntime() = default;
 
-runtime::AudioBuffer Qwen3SpeechTokenizerDecoderRuntime::decode(const Qwen3SpeechCodes & codec_codes) const {
-    const auto total_start = Clock::now();
+struct Qwen3SpeechTokenizerDecoderRuntime::DecodeStats {
+    double graph_build_ms = 0.0;
+    double input_upload_ms = 0.0;
+    double graph_compute_ms = 0.0;
+    double output_read_ms = 0.0;
+    int64_t graph_rebuilds = 0;
+
+    void add(const Qwen3SpeechTokenizerDecoderGraph & graph) {
+        input_upload_ms += graph.last_input_upload_ms();
+        graph_compute_ms += graph.last_graph_compute_ms();
+        output_read_ms += graph.last_output_read_ms();
+    }
+
+    void log(Clock::time_point started) const {
+        debug::timing_log_scalar("qwen3_tts.speech_decoder.graph.rebuilds", graph_rebuilds);
+        debug::timing_log_scalar("qwen3_tts.speech_decoder.graph.build_ms", graph_build_ms);
+        debug::timing_log_scalar("qwen3_tts.speech_decoder.input_upload_ms", input_upload_ms);
+        debug::timing_log_scalar("qwen3_tts.speech_decoder.graph.compute_ms", graph_compute_ms);
+        debug::timing_log_scalar("qwen3_tts.speech_decoder.output_read_ms", output_read_ms);
+        debug::timing_log_scalar("qwen3_tts.speech_decoder.total_ms", engine::debug::elapsed_ms(started, Clock::now()));
+    }
+};
+
+void Qwen3SpeechTokenizerDecoderRuntime::validate_codes(const Qwen3SpeechCodes & codec_codes) const {
     if (codec_codes.frames <= 0 || codec_codes.code_groups != weights_->config.num_quantizers) {
         throw std::runtime_error("Qwen3 speech decoder received invalid codec shape");
     }
     if (static_cast<int64_t>(codec_codes.codes.size()) != codec_codes.frames * codec_codes.code_groups) {
         throw std::runtime_error("Qwen3 speech decoder codec payload size mismatch");
     }
+}
+
+runtime::AudioBuffer Qwen3SpeechTokenizerDecoderRuntime::decode(const Qwen3SpeechCodes & codec_codes) const {
+    const auto total_start = Clock::now();
+    validate_codes(codec_codes);
     std::vector<float> samples;
     samples.reserve(static_cast<size_t>(codec_codes.frames * kDecodeSamplesPerCode));
-    double graph_build_ms = 0.0;
-    double input_upload_ms = 0.0;
-    double graph_compute_ms = 0.0;
-    double output_read_ms = 0.0;
-    int64_t chunks = 0;
-    int64_t graph_rebuilds = 0;
-    int64_t max_chunk_frames = 0;
+    DecodeStats stats;
+    decode_chunks(codec_codes, 0, samples, stats);
+    stats.log(total_start);
+    return runtime::AudioBuffer{kSampleRate, 1, std::move(samples)};
+}
+
+void Qwen3SpeechTokenizerDecoderRuntime::decode_chunks(
+    const Qwen3SpeechCodes & codec_codes,
+    int64_t first_frame,
+    std::vector<float> & samples,
+    DecodeStats & stats) const {
 #if defined(ENGINE_HIP_STRIX_HALO_OPTIMIZATIONS)
     const bool optimized_cache_enabled = execution_context_->backend_type() == core::BackendType::Hip;
 #endif
-    for (int64_t start = 0; start < codec_codes.frames; start += kChunkCodes) {
+    for (int64_t start = first_frame; start < codec_codes.frames; start += kChunkCodes) {
         const int64_t end = std::min<int64_t>(start + kChunkCodes, codec_codes.frames);
         const int64_t context = start > kLeftContextCodes ? kLeftContextCodes : start;
         const int64_t chunk_start = start - context;
         const int64_t chunk_frames = end - chunk_start;
-        max_chunk_frames = std::max(max_chunk_frames, chunk_frames);
         std::vector<int32_t> chunk(static_cast<size_t>(chunk_frames * codec_codes.code_groups), 0);
         for (int64_t frame = 0; frame < chunk_frames; ++frame) {
             const int64_t src_frame = chunk_start + frame;
@@ -1200,6 +1271,7 @@ runtime::AudioBuffer Qwen3SpeechTokenizerDecoderRuntime::decode(const Qwen3Speec
             graph == nullptr || !graph->matches(*weights_, chunk_frames, execution_context_->backend(), threads);
         if (graph_rebuilt) {
             const auto build_start = Clock::now();
+            reference_graph_.reset();
             graph.reset();
             auto replacement = std::make_unique<Qwen3SpeechTokenizerDecoderGraph>(
                 weights_,
@@ -1208,15 +1280,12 @@ runtime::AudioBuffer Qwen3SpeechTokenizerDecoderRuntime::decode(const Qwen3Speec
                 *constants_,
                 graph_arena_bytes_,
                 flash_attention_);
-            graph_build_ms += engine::debug::elapsed_ms(build_start, Clock::now());
+            stats.graph_build_ms += engine::debug::elapsed_ms(build_start, Clock::now());
             graph = std::move(replacement);
-            ++graph_rebuilds;
+            ++stats.graph_rebuilds;
         }
         auto decoded = graph->run(chunk.data(), chunk.size());
-        input_upload_ms += graph->last_input_upload_ms();
-        graph_compute_ms += graph->last_graph_compute_ms();
-        output_read_ms += graph->last_output_read_ms();
-        ++chunks;
+        stats.add(*graph);
         const int64_t drop = context * kDecodeSamplesPerCode;
         if (drop > static_cast<int64_t>(decoded.size())) {
             throw std::runtime_error("Qwen3 speech decoder chunk context exceeds decoded waveform");
@@ -1230,12 +1299,83 @@ runtime::AudioBuffer Qwen3SpeechTokenizerDecoderRuntime::decode(const Qwen3Speec
             decoded.begin() + static_cast<std::ptrdiff_t>(drop),
             decoded.begin() + static_cast<std::ptrdiff_t>(valid_samples));
     }
-    debug::timing_log_scalar("qwen3_tts.speech_decoder.graph.rebuilds", graph_rebuilds);
-    debug::timing_log_scalar("qwen3_tts.speech_decoder.graph.build_ms", graph_build_ms);
-    debug::timing_log_scalar("qwen3_tts.speech_decoder.input_upload_ms", input_upload_ms);
-    debug::timing_log_scalar("qwen3_tts.speech_decoder.graph.compute_ms", graph_compute_ms);
-    debug::timing_log_scalar("qwen3_tts.speech_decoder.output_read_ms", output_read_ms);
-    debug::timing_log_scalar("qwen3_tts.speech_decoder.total_ms", engine::debug::elapsed_ms(total_start, Clock::now()));
+}
+
+bool Qwen3SpeechTokenizerDecoderRuntime::can_prime_reference(int64_t frames) noexcept {
+    // decode() starts a new chunk every kChunkCodes frames; a longer reference would reach past the first one.
+    return frames > 0 && frames < kChunkCodes;
+}
+
+std::shared_ptr<const Qwen3SpeechDecoderReferenceState> Qwen3SpeechTokenizerDecoderRuntime::prime_reference(
+    const Qwen3SpeechCodes & reference) const {
+    const auto started = Clock::now();
+    validate_codes(reference);
+    if (!can_prime_reference(reference.frames)) {
+        throw std::runtime_error("Qwen3 speech decoder reference is too long for a primed state");
+    }
+    graph_.reset();
+    reference_graph_.reset();
+    if (!reference_state_) reference_state_ = std::make_unique<Qwen3SpeechDecoderStreamState>(graph_arena_bytes_);
+    Qwen3SpeechTokenizerDecoderGraph graph(
+        weights_, reference.frames, *execution_context_, *constants_, graph_arena_bytes_, flash_attention_, reference_state_.get());
+    reference_state_->reset();
+    graph.run(reference.codes.data(), reference.codes.size());
+    auto state = std::make_shared<Qwen3SpeechDecoderReferenceState>();
+    state->weights = weights_;
+    state->reference = reference;
+    state->layout = reference_state_->layout();
+    state->values = reference_state_->save();
+    debug::timing_log_scalar("qwen3_tts.speech_decoder.reference_state_mb",
+        static_cast<double>(state->values.size() * sizeof(float)) / (1024.0 * 1024.0));
+    debug::timing_log_scalar("qwen3_tts.speech_decoder.reference_prime_ms", engine::debug::elapsed_ms(started));
+    return state;
+}
+
+bool Qwen3SpeechTokenizerDecoderRuntime::matches_reference(
+    const Qwen3SpeechDecoderReferenceState & state,
+    const Qwen3SpeechCodes & reference) const {
+    return state.weights.lock() == weights_ && state.reference.frames == reference.frames &&
+        state.reference.code_groups == reference.code_groups && state.reference.codes == reference.codes;
+}
+
+runtime::AudioBuffer Qwen3SpeechTokenizerDecoderRuntime::decode_after_reference(
+    const Qwen3SpeechDecoderReferenceState & state,
+    const Qwen3SpeechCodes & codec_codes) const {
+    const auto total_start = Clock::now();
+    validate_codes(codec_codes);
+    if (state.weights.lock() != weights_) {
+        throw std::runtime_error("Qwen3 speech decoder reference state belongs to another runtime");
+    }
+    const auto & reference = state.reference;
+    const int64_t first_frames = std::min(kChunkCodes - reference.frames, codec_codes.frames);
+    const int threads = std::max(1, execution_context_->config().threads);
+    DecodeStats stats;
+    if (reference_graph_ == nullptr ||
+        !reference_graph_->matches(*weights_, first_frames, execution_context_->backend(), threads)) {
+        const auto build_start = Clock::now();
+        graph_.reset();
+        reference_graph_.reset();
+        if (!reference_state_) reference_state_ = std::make_unique<Qwen3SpeechDecoderStreamState>(graph_arena_bytes_);
+        reference_graph_ = std::make_unique<Qwen3SpeechTokenizerDecoderGraph>(
+            weights_, first_frames, *execution_context_, *constants_, graph_arena_bytes_, flash_attention_, reference_state_.get());
+        stats.graph_build_ms += engine::debug::elapsed_ms(build_start, Clock::now());
+        ++stats.graph_rebuilds;
+    }
+    if (reference_state_->layout() != state.layout) {
+        throw std::runtime_error("Qwen3 speech decoder reference state layout changed");
+    }
+    reference_state_->restore(state.values, reference.frames);
+    auto samples = reference_graph_->run(
+        codec_codes.codes.data(), static_cast<size_t>(first_frames * codec_codes.code_groups));
+    stats.add(*reference_graph_);
+    if (first_frames < codec_codes.frames) {
+        // Later chunks of decode() see kLeftContextCodes frames before the boundary, which may still be reference frames.
+        Qwen3SpeechCodes combined = reference;
+        combined.frames += codec_codes.frames;
+        combined.codes.insert(combined.codes.end(), codec_codes.codes.begin(), codec_codes.codes.end());
+        decode_chunks(combined, kChunkCodes, samples, stats);
+    }
+    stats.log(total_start);
     return runtime::AudioBuffer{kSampleRate, 1, std::move(samples)};
 }
 
@@ -1317,7 +1457,8 @@ runtime::AudioBuffer Qwen3SpeechTokenizerDecoderRuntime::decode_stream_chunk(
 }
 
 size_t Qwen3SpeechTokenizerDecoderRuntime::cached_graph_count() const noexcept {
-    size_t count = (graph_ != nullptr) + (stream_graph_ != nullptr) + (stream_initial_graph_ != nullptr);
+    size_t count = (graph_ != nullptr) + (reference_graph_ != nullptr) + (stream_graph_ != nullptr) +
+        (stream_initial_graph_ != nullptr);
     for (const auto & graph : optimized_graphs_) count += graph != nullptr;
     for (const auto & entry : stateful_graphs_) count += entry.second != nullptr;
     return count;
@@ -1325,6 +1466,8 @@ size_t Qwen3SpeechTokenizerDecoderRuntime::cached_graph_count() const noexcept {
 
 void Qwen3SpeechTokenizerDecoderRuntime::release_runtime_graphs() {
     graph_.reset();
+    reference_graph_.reset();
+    reference_state_.reset();
     stream_graph_.reset();
     stream_initial_graph_.reset();
     for (auto & graph : optimized_graphs_) graph.reset();

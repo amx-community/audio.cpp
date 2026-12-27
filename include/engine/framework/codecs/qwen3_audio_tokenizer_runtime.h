@@ -101,6 +101,8 @@ private:
 struct Qwen3SpeechTokenizerDecoderWeights;
 class Qwen3SpeechTokenizerDecoderGraph;
 class Qwen3SpeechDecoderStreamState;
+// Decoder history after a voice reference; immutable, usable only with the runtime that made it.
+struct Qwen3SpeechDecoderReferenceState;
 
 // Owns offline/windowed/stateful graphs and stream state for one session.
 // execution_context must outlive the runtime; reset_stream() starts an utterance.
@@ -127,6 +129,17 @@ public:
         int64_t context_frames,
         int64_t frames_per_chunk) const;
 
+    // Reference lengths whose decoder state can stand in for decoding the reference again.
+    static bool can_prime_reference(int64_t frames) noexcept;
+    // Decode a voice reference once and keep the convolution and attention history it leaves.
+    std::shared_ptr<const Qwen3SpeechDecoderReferenceState> prime_reference(const Qwen3SpeechCodes & reference) const;
+    bool matches_reference(const Qwen3SpeechDecoderReferenceState & state, const Qwen3SpeechCodes & reference) const;
+    // Audio of the codes that follow the reference: decode(reference + codes) without the reference samples, with the
+    // same chunk boundaries. Equal up to floating point summation order.
+    runtime::AudioBuffer decode_after_reference(
+        const Qwen3SpeechDecoderReferenceState & state,
+        const Qwen3SpeechCodes & codec_codes) const;
+
     // Clear stateful convolution and attention history between utterances.
     void reset_stream() const;
     // Drop all decoder workspaces and history between utterances, keeping weights.
@@ -134,6 +147,11 @@ public:
     size_t cached_graph_count() const noexcept;
 
 private:
+    struct DecodeStats;
+    void validate_codes(const Qwen3SpeechCodes & codec_codes) const;
+    void decode_chunks(const Qwen3SpeechCodes & codec_codes, int64_t first_frame,
+                       std::vector<float> & samples, DecodeStats & stats) const;
+
     core::ExecutionContext * execution_context_ = nullptr;
     std::shared_ptr<const Qwen3SpeechTokenizerDecoderWeights> weights_;
     size_t graph_arena_bytes_ = 0;
@@ -143,6 +161,9 @@ private:
     mutable std::unique_ptr<Qwen3SpeechDecoderStreamState> stream_state_;
     mutable int64_t stream_graph_capacity_ = 0;
     mutable std::map<int64_t, std::unique_ptr<Qwen3SpeechTokenizerDecoderGraph>> stateful_graphs_;
+    // Offline decoding keeps one graph: graph_ or, after a primed reference, reference_graph_ with its own history.
+    mutable std::unique_ptr<Qwen3SpeechDecoderStreamState> reference_state_;
+    mutable std::unique_ptr<Qwen3SpeechTokenizerDecoderGraph> reference_graph_;
     mutable std::unique_ptr<Qwen3SpeechTokenizerDecoderGraph> graph_;
     mutable std::unique_ptr<Qwen3SpeechTokenizerDecoderGraph> stream_graph_;
     mutable std::unique_ptr<Qwen3SpeechTokenizerDecoderGraph> stream_initial_graph_;
