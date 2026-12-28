@@ -91,6 +91,52 @@ inline void cvt32(const float * src, uint16_t * dst, float s) {
     _mm512_storeu_si512(dst, (__m512i) _mm512_cvtne2ps_pbh(hi, lo));
 }
 
+// ggml_v_expf() for the scores, with +0 where that returns a denormal: the CPU takes a microcode assist of a hundred
+// cycles or more for every vector that produces one, and a softmax row has many scores below -87. cvt32 turns denormals
+// into zeros anyway (VCVTNE2PS2BF16 ignores MXCSR), so softmax(KQ) in bf16 is the same. For x <= 0 (a score less
+// the maximum) and NaN every other result has the bits of ggml_v_expf(), whose steps up to the scaling these are; a huge
+// positive x, for which that returns inf, is not handled. MXCSR is not touched.
+inline __m512 expf_nodenorm(__m512 x) {
+    const __m512 r = _mm512_set1_ps(0x1.8p23f);
+    const __m512 z = _mm512_fmadd_ps(x, _mm512_set1_ps(0x1.715476p+0f), r);
+    const __m512 n = _mm512_sub_ps(z, r);
+    const __m512 b = _mm512_fnmadd_ps(n, _mm512_set1_ps(0x1.7f7d1cp-20f), _mm512_fnmadd_ps(n, _mm512_set1_ps(0x1.62e4p-1f), x));
+    const __m512 u = _mm512_mul_ps(b, b);
+    __m512 j = _mm512_fmadd_ps(
+        _mm512_fmadd_ps(_mm512_fmadd_ps(_mm512_set1_ps(0x1.0e4020p-7f), b, _mm512_set1_ps(0x1.573e2ep-5f)), u,
+                        _mm512_fmadd_ps(_mm512_set1_ps(0x1.555e66p-3f), b, _mm512_set1_ps(0x1.fffdb6p-2f))),
+        u, _mm512_fmadd_ps(_mm512_set1_ps(0x1.ffffecp-1f), b, _mm512_set1_ps(1.0f)));
+    // j is in [0.70, 1.42]: j * 2^n is normal for n >= -125 and denormal or zero for n <= -127
+    const __mmask16 low = _mm512_cmp_ps_mask(n, _mm512_set1_ps(-125.0f), _CMP_LT_OQ);
+    if (_mm512_kortestz(low, low)) {
+        return _mm512_scalef_ps(j, n);
+    }
+    // n = -126: normal for j >= 1, and 1 - 2^-24 rounds up to 2^-126
+    const __mmask16 edge = _mm512_cmp_ps_mask(n, _mm512_set1_ps(-126.0f), _CMP_EQ_OQ) &
+                           _mm512_cmp_ps_mask(j, _mm512_set1_ps(0x1.fffffep-1f), _CMP_GE_OQ);
+    const __mmask16 keep = (__mmask16) (~low | edge);
+    j = _mm512_mask_max_ps(j, edge, j, _mm512_set1_ps(1.0f));
+    return _mm512_maskz_scalef_ps(keep, j, _mm512_maskz_mov_ps(keep, n));
+}
+
+// ggml_vec_soft_max_f32() of one row of a tile: q = exp(q - max), returns the sum, added up in the same order
+inline double soft_max_row(float * q, float max) {
+    const __m512 vmax = _mm512_set1_ps(max);
+    double sum = 0;
+    for (int i = 0; i < KT; i += 16) {
+        const __m512 val = expf_nodenorm(_mm512_sub_ps(_mm512_loadu_ps(q + i), vmax));
+        _mm512_storeu_ps(q + i, val);
+        sum += (double) _mm512_reduce_add_ps(val);
+    }
+    return sum;
+}
+
+// GGML_FA_SOFTMAX_NODENORM=0 returns ggml_vec_soft_max_f32()
+inline bool softmax_nodenorm() {
+    static const bool on = !switched_off("GGML_FA_SOFTMAX_NODENORM");
+    return on;
+}
+
 // per-thread cache of the packed K/V of one head, valid within one FLASH_ATTN_EXT op execution
 struct head_cache {
     uint64_t     gen = 0;

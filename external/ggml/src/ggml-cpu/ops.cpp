@@ -9187,6 +9187,12 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                 M[tq] = Mnew;
 
 
+#if defined(GGML_FA_AMX) && defined(__AVX512DQ__)  // without DQ, ggml_vec_soft_max_f32 adds the sum up in rows of 8
+                if (use_amx && fa_amx::softmax_nodenorm()) {
+                    S[tq] += fa_amx::soft_max_row(kq_row, Mnew);
+                    continue;
+                }
+#endif
                 S[tq] += ggml_vec_soft_max_f32(KV_TILE_SZ, kq_row, kq_row, Mnew);
             }
 
