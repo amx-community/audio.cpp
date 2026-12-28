@@ -7995,21 +7995,28 @@ static void ggml_compute_forward_upscale_f32(
     }
 
     if (mode == GGML_SCALE_MODE_NEAREST) {
-        for (int64_t i3 = 0; i3 < ne3; i3++) {
+        // rows are split over the threads, so tensors with ne2 == 1 (1D signals) run on all of them too
+        const int64_t nr  = ne1*ne2*ne3;
+        const int64_t dr  = (nr + nth - 1)/nth;
+        const int64_t ir0 = std::min(dr*ith, nr);
+        const int64_t ir1 = std::min(ir0 + dr, nr);
+
+        for (int64_t ir = ir0; ir < ir1; ir++) {
+            const int64_t i3 = ir/(ne1*ne2);
+            const int64_t i2 = (ir - i3*ne1*ne2)/ne1;
+            const int64_t i1 = ir - i3*ne1*ne2 - i2*ne1;
+
             const int64_t i03 = i3 / sf3;
-            for (int64_t i2 = ith; i2 < ne2; i2 += nth) {
-                const int64_t i02 = i2 / sf2;
-                for (int64_t i1 = 0; i1 < ne1; i1++) {
-                    const int64_t i01 = i1 / sf1;
-                    for (int64_t i0 = 0; i0 < ne0; i0++) {
-                        const int64_t i00 = i0 / sf0;
+            const int64_t i02 = i2 / sf2;
+            const int64_t i01 = i1 / sf1;
 
-                        const float * x = (float *)((char *) src0->data + i00*nb00 + i01*nb01 + i02*nb02 + i03*nb03);
-                              float * y = (float *)((char *)  dst->data +  i0*nb0  +  i1*nb1  +  i2*nb2  +  i3*nb3);
+            for (int64_t i0 = 0; i0 < ne0; i0++) {
+                const int64_t i00 = i0 / sf0;
 
-                        *y = *x;
-                    }
-                }
+                const float * x = (float *)((char *) src0->data + i00*nb00 + i01*nb01 + i02*nb02 + i03*nb03);
+                      float * y = (float *)((char *)  dst->data +  i0*nb0  +  i1*nb1  +  i2*nb2  +  i3*nb3);
+
+                *y = *x;
             }
         }
     } else if (mode == GGML_SCALE_MODE_BILINEAR && (mode_flags & GGML_SCALE_FLAG_ANTIALIAS)) {
