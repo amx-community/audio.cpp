@@ -1653,7 +1653,49 @@ inline static void ggml_vec_sum_bf16_ggf(const int n, float * s, const ggml_bf16
 inline static void ggml_vec_max_f32(const int n, float * s, const float * x) {
 #ifndef GGML_USE_ACCELERATE
     float max = -INFINITY;
-    for (int i = 0; i < n; ++i) {
+    int i = 0;
+    // MAXPS returns its second operand for equal values and NaN, as MAX does, so only the order in which the lanes are
+    // folded differs from the scalar loop: the result is the same unless x has NaN (or the sign of a zero maximum)
+#if defined(__AVX512F__)
+    if (n >= 16) {
+        __m512 m0 = _mm512_set1_ps(-INFINITY);
+        __m512 m1 = m0;
+        __m512 m2 = m0;
+        __m512 m3 = m0;
+        for (; i + 64 <= n; i += 64) {
+            m0 = _mm512_max_ps(m0, _mm512_loadu_ps(x + i));
+            m1 = _mm512_max_ps(m1, _mm512_loadu_ps(x + i + 16));
+            m2 = _mm512_max_ps(m2, _mm512_loadu_ps(x + i + 32));
+            m3 = _mm512_max_ps(m3, _mm512_loadu_ps(x + i + 48));
+        }
+        for (; i + 16 <= n; i += 16) {
+            m0 = _mm512_max_ps(m0, _mm512_loadu_ps(x + i));
+        }
+        max = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_max_ps(m0, m1), _mm512_max_ps(m2, m3)));
+    }
+#elif defined(__AVX2__)
+    if (n >= 8) {
+        __m256 m0 = _mm256_set1_ps(-INFINITY);
+        __m256 m1 = m0;
+        __m256 m2 = m0;
+        __m256 m3 = m0;
+        for (; i + 32 <= n; i += 32) {
+            m0 = _mm256_max_ps(m0, _mm256_loadu_ps(x + i));
+            m1 = _mm256_max_ps(m1, _mm256_loadu_ps(x + i + 8));
+            m2 = _mm256_max_ps(m2, _mm256_loadu_ps(x + i + 16));
+            m3 = _mm256_max_ps(m3, _mm256_loadu_ps(x + i + 24));
+        }
+        for (; i + 8 <= n; i += 8) {
+            m0 = _mm256_max_ps(m0, _mm256_loadu_ps(x + i));
+        }
+        m0 = _mm256_max_ps(_mm256_max_ps(m0, m1), _mm256_max_ps(m2, m3));
+        __m128 m = _mm_max_ps(_mm256_castps256_ps128(m0), _mm256_extractf128_ps(m0, 1));
+        m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+        m = _mm_max_ss(m, _mm_movehdup_ps(m));
+        max = _mm_cvtss_f32(m);
+    }
+#endif
+    for (; i < n; ++i) {
         max = MAX(max, x[i]);
     }
     *s = max;
