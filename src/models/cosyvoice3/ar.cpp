@@ -163,11 +163,7 @@ std::shared_ptr<CosyVoice3Qwen2ARWeights> load_ar_weights(
         weight_context_bytes);
     const auto & source = *assets.llm_weights;
     const auto & config = assets.config;
-    weights->qwen.token_embedding = weights->store->load_tensor(
-        source,
-        "llm.model.model.embed_tokens.weight",
-        storage_type,
-        {config.text_vocab_size, config.hidden_size});
+    // No qwen.token_embedding: the decoder is only fed embeddings, looked up below in the host tables.
     weights->qwen.stack.layers.reserve(static_cast<size_t>(config.layers));
     for (int64_t layer = 0; layer < config.layers; ++layer) {
         weights->qwen.stack.layers.push_back(load_qwen_layer(*weights->store, source, config, storage_type, layer));

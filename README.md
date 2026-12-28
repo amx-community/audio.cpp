@@ -88,7 +88,7 @@ value; `1` keeps working as before.
 
 | Path | Switches on with | Turn off | What runs on AMX |
 |---|---|---|---|
-| AMX weight buffer | AMX-INT8 | `AUDIOCPP_AMX_STORES=0` | Q8_0 matrices of `gigaam_asr.weights` (GigaAM v3, v4, Multilingual-v2), `crisperwhisper.weights` (Whisper, CrisperWhisper), `cosyvoice3.flow.dit.weights` (the CosyVoice3 flow), `supertonic.weights` (the pointwise kernels of a Supertonic 3 Q8_0 package; F16 has none) and `qwen3_tts.talker.weights` (the Qwen3-TTS talker and code predictor): the stores measured to gain. `AUDIOCPP_AMX_STORES=<store>[,<store>…]` or `all` names the stores as before; `all` is slower for CosyVoice3, whose autoregressive decoder and speech tokenizer run one token at a time. The log says `[amx] <store>: N Q8_0 tensors, … MiB in the AMX buffer` |
+| AMX weight buffer | AMX-INT8 | `AUDIOCPP_AMX_STORES=0` | Q8_0 matrices of `gigaam_asr.weights` (GigaAM v3, v4, Multilingual-v2), `crisperwhisper.weights` (Whisper, CrisperWhisper), `cosyvoice3.flow.dit.weights` and `cosyvoice3.ar.weights` (the CosyVoice3 flow and its autoregressive decoder), `supertonic.weights` (the pointwise kernels of a Supertonic 3 Q8_0 package; F16 has none) and `qwen3_tts.talker.weights` (the Qwen3-TTS talker and code predictor): the stores measured to gain. `AUDIOCPP_AMX_STORES=<store>[,<store>…]` or `all` names the stores as before. The log says `[amx] <store>: N Q8_0 tensors, … MiB in the AMX buffer` |
 | AMX flash attention | AMX-BF16 | `GGML_FA_AMX=0` | the tiled CPU flash attention (64 or more query rows, F16/F32 K and V, head sizes divisible by 32) of every model that does not ask for F32 attention: the Whisper encoder (the fork asks for default precision there on the CPU backend) and the CosyVoice3 flow DiT. GigaAM asks for F32 and is not affected |
 | AMX Conv1d for HiFT | AMX-BF16 | `AUDIOCPP_HIFT_AMX=0` | the stride-1 convolutions of the HiFT vocoder (CosyVoice3) on the CPU backend; off, they run on upstream's direct F32 kernel (`cosyvoice3.conv1d_direct`) |
 | AMX for the Fish DAC codec | AMX-BF16 | `AUDIOCPP_FISH_CODEC_AMX=0` | the decoder convolutions of the Fish DAC codec (`fish_drama3`, `fish_audio`) on the CPU backend: 25 Conv1d and 6 ConvTranspose1d (polyphase); the last conv (96 → 1, no AMX shape) on the AVX512-FP16 tiles where the CPU has them. Off, the F16 graph runs (im2col + GEMM, `ggml_conv_transpose_1d`) |
@@ -124,10 +124,12 @@ GigaAM numbers are in [the GigaAM-v4 section](#long-audio) (Q8_0 4.34 / 4.86 % w
 with upload), the machine quiet but not idle; median of 3 (2 for the switched-off rows). With only `GGML_FA_AMX=0` (Q8_0 weights still on AMX-INT8)
 19.35 s.
 
-**Sound.** CosyVoice3 with AMX is exactly what the explicit variables gave before (`AUDIOCPP_AMX_STORES=cosyvoice3.flow.dit.weights`,
-`GGML_FA_AMX=1`, `AUDIOCPP_HIFT_AMX=1`, plus `GGML_ROPE_MEMO=1`): the same WAV byte for byte. Against `AUDIOCPP_AMX=0` it is
-another rendering of the same phrase (same length; the flow runs on Q8_0 AMX tiles and BF16 attention and the vocoder on
-BF16, so the waveforms do not line up sample by sample). The HiFT path alone changes the phase of the vocoder's sine source
+**Sound.** The CosyVoice3 autoregressive decoder runs from the AMX buffer too, and its last bits differ, so with the same
+seed it samples another take. `AUDIOCPP_AMX_STORES=cosyvoice3.flow.dit.weights` with `GGML_FA_SPLIT_VALID=0` gives the takes
+of the bases before, byte for byte. Against `AUDIOCPP_AMX=0` those takes are
+another rendering of the same phrase (same length; the flow runs its Q8_0 products from the AMX buffer, where an
+AVX512-VNNI kernel takes them by default (`GGML_AMX_Q8_ROWS=0` returns the tiles, slower here), its attention and the vocoder's
+convolutions on AMX-BF16, so the waveforms do not line up sample by sample). The HiFT path alone changes the phase of the vocoder's sine source
 (correlation 0.5–0.7 against the F32 path, log-mel L1 0.14–0.19) for a small gain over the direct F32 kernel (the time outside
 the flow and the language model, vocoder included, 0.64 → 0.56 s per request on 4 threads); `AUDIOCPP_HIFT_AMX=0` keeps the F32 vocoder with the rest of AMX on. GigaEdge TTS is F32 by
 default and takes no AMX path unless asked (`gigaedge_tts.conv1d_amx`, below): its default output is byte-identical with AMX on

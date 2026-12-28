@@ -59,12 +59,20 @@ void validate_runtime_config(const CausalDecoderRuntimeConfig & config) {
     }
 }
 
+// A model whose decoder is only fed embeddings may leave the table out of its weights.
+void require_token_embedding(const CausalDecoderRuntimeWeights & weights) {
+    if (weights.token_embedding.tensor == nullptr) {
+        throw std::runtime_error("QwenCausalDecodeRuntime token input requires a token embedding; this model loads none");
+    }
+}
+
 core::TensorValue token_embedding_input(
     core::ModuleBuildContext & ctx,
     const CausalDecoderRuntimeWeights & weights,
     const CausalDecoderConfig & config,
     ggml_tensor * token_ids,
     int64_t steps) {
+    require_token_embedding(weights);
     auto ids = core::wrap_tensor(
         token_ids,
         core::TensorShape::from_dims({steps}),
@@ -84,6 +92,7 @@ core::TensorValue token_embedding_input_batched(
     ggml_tensor * token_ids,
     int64_t batch_size,
     int64_t steps) {
+    require_token_embedding(weights);
     auto ids = core::wrap_tensor(
         token_ids,
         core::TensorShape::from_dims({batch_size, steps}),
