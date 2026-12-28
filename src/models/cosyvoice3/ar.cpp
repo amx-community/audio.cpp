@@ -5,6 +5,7 @@
 #include "engine/framework/debug/profiler.h"
 #include "engine/framework/modules/transformers/causal_decoder_runtime.h"
 #include "engine/framework/modules/weight_binding.h"
+#include "engine/framework/runtime/errors.h"
 #include "engine/framework/sampling/hf_sampler.h"
 #include "engine/framework/sampling/torch_random.h"
 
@@ -493,16 +494,27 @@ public:
             if (step < min_len) {
                 log_probs[static_cast<size_t>(sos)] = -std::numeric_limits<float>::infinity();
             }
-            const int32_t token = ras_sample(
-                std::move(log_probs),
-                decoded_tokens,
-                request.top_k,
-                scratch,
-                fallback_rng,
-                sampling_policy_,
-                request.seed,
-                sample_call_index,
-                rng_offset_blocks);
+            const auto sample = [&](std::vector<float> scores) {
+                return ras_sample(
+                    std::move(scores),
+                    decoded_tokens,
+                    request.top_k,
+                    scratch,
+                    fallback_rng,
+                    sampling_policy_,
+                    request.seed,
+                    sample_call_index,
+                    rng_offset_blocks);
+            };
+            int32_t token = sample(std::move(log_probs));
+            if (step < min_len && token >= config.speech_token_size) {
+                // Any id from speech_token_size on ends the speech, not only sos: too early, so sample once more
+                // without them. Masking them from the start would change requests in which none was sampled.
+                log_probs = log_softmax(logits);
+                std::fill(log_probs.begin() + static_cast<std::ptrdiff_t>(config.speech_token_size), log_probs.end(),
+                          -std::numeric_limits<float>::infinity());
+                token = sample(std::move(log_probs));
+            }
             if (token >= config.speech_token_size) {
                 break;
             }
@@ -526,6 +538,9 @@ public:
                 config.hidden_size,
                 token,
                 "sampled speech")).logits;
+        }
+        if (out.speech_tokens.empty()) {  // only with min_tokens = 0
+            throw engine::runtime::InvalidRequestError("CosyVoice3 generated no speech tokens; raise min_tokens or change the seed");
         }
         debug::timing_log_scalar("cosyvoice3.ar.decode.total_ms", engine::debug::elapsed_ms(timing_start, Clock::now()));
         (void) prefill_steps;
