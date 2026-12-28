@@ -298,9 +298,15 @@ int32_t nucleus_sample(
     uint64_t & rng_offset_blocks) {
     std::vector<int32_t> order(log_probs.size());
     std::iota(order.begin(), order.end(), 0);
-    std::stable_sort(order.begin(), order.end(), [&](int32_t lhs, int32_t rhs) {
-        return log_probs[static_cast<size_t>(lhs)] > log_probs[static_cast<size_t>(rhs)];
+    // At most top_k tokens are kept, so only those are put in order: by score, equal scores by index, the order a
+    // stable sort of the whole vocabulary gives.
+    const auto head = order.begin() + static_cast<std::ptrdiff_t>(std::min<int64_t>(top_k, static_cast<int64_t>(order.size())));
+    std::partial_sort(order.begin(), head, order.end(), [&](int32_t lhs, int32_t rhs) {
+        const float l = log_probs[static_cast<size_t>(lhs)];
+        const float r = log_probs[static_cast<size_t>(rhs)];
+        return l > r || (l == r && lhs < rhs);
     });
+    order.erase(head, order.end());
 
     std::vector<int32_t> kept;
     std::vector<float> kept_scores;
