@@ -373,6 +373,40 @@ ggml_tensor * reflect_pad_1d(
     return ggml_pad_reflect_1d(ctx, x, static_cast<int>(left), static_cast<int>(right));
 }
 
+// fork patch: the AMX convolution takes over the padding, bias, Snake and residual around it (conv1d_amx.h)
+bool amx_fused(const Conv1dWeights & conv) {
+    return conv.amx_params && !conv.direct_params && conv1d_amx::fuse_enabled();
+}
+
+conv1d_amx::conv_params * amx_params(const Conv1dWeights & conv) {
+    static_assert(sizeof(conv1d_amx::conv_params) == sizeof(Conv1dWeights::AmxParams), "conv1d_amx params layout");
+    return reinterpret_cast<conv1d_amx::conv_params *>(conv.amx_params.get());
+}
+
+// residual + conv(pad(snake(x))) + bias; act and residual may be null, extra_left is added to the padding of conv
+ggml_tensor * conv1d_amx_fused(
+    ggml_context * ctx,
+    ggml_tensor * x,
+    const Conv1dWeights & conv,
+    const std::string & name,
+    int64_t extra_left = 0,
+    const SnakeWeights * act = nullptr,
+    ggml_tensor * residual = nullptr) {
+    const bool sided = conv.pad_left != 0 || conv.pad_right != 0;
+    conv1d_amx::fused_steps steps;
+    steps.pad_left = (sided ? conv.pad_left : conv.padding) + extra_left;
+    steps.pad_right = sided ? conv.pad_right : conv.padding;
+    if (act != nullptr) {
+        steps.alpha = act->alpha_tensor.tensor;
+        steps.inv_alpha = act->inv_alpha_tensor.tensor;
+    }
+    steps.bias = conv.use_bias ? conv.bias_tensor.tensor : nullptr;
+    steps.residual = residual != nullptr ? contiguous_if_needed(ctx, residual) : nullptr;
+    return named(
+        conv1d_amx::build(ctx, contiguous_if_needed(ctx, x), conv.amx_weight_tensor.tensor, amx_params(conv), conv.out_channels, steps),
+        name.c_str());
+}
+
 ggml_tensor * conv1d(
     ggml_context * ctx,
     ggml_tensor * x,
@@ -408,6 +442,10 @@ ggml_tensor * conv1d(
         }
     }
 
+    if (amx_fused(conv)) {
+        return conv1d_amx_fused(ctx, x, conv, name);
+    }
+
     ggml_tensor * input = contiguous_if_needed(ctx, x);
     int64_t padding = conv.padding;
     if (conv.pad_left != 0 || conv.pad_right != 0) {
@@ -429,10 +467,8 @@ ggml_tensor * conv1d(
         if (padding != 0) {
             input = ggml_pad_ext(ctx, input, static_cast<int>(padding), static_cast<int>(padding), 0, 0, 0, 0, 0, 0);
         }
-        static_assert(sizeof(conv1d_amx::conv_params) == sizeof(Conv1dWeights::AmxParams), "conv1d_amx params layout");
         ggml_tensor * y = conv1d_amx::build(
-            ctx, contiguous_if_needed(ctx, input), conv.amx_weight_tensor.tensor,
-            reinterpret_cast<conv1d_amx::conv_params *>(conv.amx_params.get()), conv.out_channels);
+            ctx, contiguous_if_needed(ctx, input), conv.amx_weight_tensor.tensor, amx_params(conv), conv.out_channels);
         if (conv.use_bias) {
             y = ggml_add(ctx, y, weight_2d(ctx, conv.bias_tensor, 1, conv.out_channels, name + ".bias"));
         }
@@ -487,6 +523,9 @@ ggml_tensor * causal_conv1d_nearest_upsample(
         contiguous->ne[3],
         GGML_SCALE_MODE_NEAREST);
     upsampled = named(upsampled, (name + ".nearest").c_str());
+    if (amx_fused(conv)) {
+        return conv1d_amx_fused(ctx, upsampled, conv, name, conv.kernel - 1);
+    }
     auto * padded = ggml_pad_ext(ctx, upsampled, static_cast<int>(conv.kernel - 1), 0, 0, 0, 0, 0, 0, 0);
     return conv1d(ctx, padded, conv, name, false);
 }
@@ -510,6 +549,13 @@ ggml_tensor * resblock(
     const std::string & name,
     bool allow_pointwise_fastpath) {
     for (size_t index = 0; index < block.convs1.size(); ++index) {
+        if (amx_fused(block.convs1[index]) && amx_fused(block.convs2[index])) {
+            ggml_tensor * y = conv1d_amx_fused(
+                ctx, x, block.convs1[index], name + ".convs1." + std::to_string(index), 0, &block.activations1[index]);
+            x = conv1d_amx_fused(
+                ctx, y, block.convs2[index], name + ".residual." + std::to_string(index), 0, &block.activations2[index], x);
+            continue;
+        }
         ggml_tensor * xt = snake(ctx, x, block.activations1[index], name + ".act1." + std::to_string(index));
         xt = conv1d(ctx, xt, block.convs1[index], name + ".convs1." + std::to_string(index), allow_pointwise_fastpath);
         xt = snake(ctx, xt, block.activations2[index], name + ".act2." + std::to_string(index));

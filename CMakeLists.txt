@@ -697,6 +697,7 @@ add_library(engine_core OBJECT
     src/framework/modules/pitch_extractors/rmvpe_pitch_extractor.cpp
     src/framework/modules/vocoders/bigvgan_vocoder.cpp
     src/framework/modules/vocoders/hifigan_vocoder.cpp
+    src/framework/modules/vocoders/conv1d_amx.cpp
     src/framework/modules/vocoders/hift_vocoder.cpp
     src/framework/modules/speech_encoders/wav2vec2_encoder.cpp
     src/framework/modules/speech_encoders/wav2vec2_bert_encoder.cpp
@@ -822,6 +823,9 @@ if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
     # Keep the float32 filter rounding identical to torchaudio's lfilter.
     set_source_files_properties(src/framework/audio/loudness.cpp
+        PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+    # Keep the Snake, bias and residual of the HiFT convolution identical to the separate ggml ops.
+    set_source_files_properties(src/framework/modules/vocoders/conv1d_amx.cpp
         PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 endif()
 

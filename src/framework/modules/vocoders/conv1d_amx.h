@@ -10,6 +10,10 @@
 // Wp[OC][k][ICp] bf16. C tiles are 16 output channels x 16 time steps and land directly in ggml's [OC][T] layout.
 //
 // Two ggml custom ops: prepare (x -> xp) and conv (xp, Wp -> y); the graph puts the thread barrier between them.
+// They also do what surrounds the convolution in the vocoder, with the same bits as separate ggml ops, so the graph does
+// not write and read each step through memory: prepare applies Snake and the zero padding, conv adds the bias and the
+// residual. AUDIOCPP_HIFT_AMX_FUSE=0 returns the separate ops. The kernels are in conv1d_amx.cpp, which is compiled
+// without FMA contraction: x + s*s/alpha must round after every operation, as the ggml ops do.
 // On by default where the CPU has AMX-BF16 (AUDIOCPP_HIFT_AMX=0 turns it off), on the CPU backend, for convolutions with
 // stride 1 and OC % 16 == 0.
 // Tile registers tmm4..tmm7 configured 16 x 64 bytes, as ggml's AMX code does, so the configs never conflict.
@@ -25,7 +29,6 @@
 #include <vector>
 
 #if defined(__x86_64__) && defined(__linux__) && defined(__GNUC__)
-#include <immintrin.h>
 #define AUDIOCPP_CONV1D_AMX 1
 #endif
 
@@ -62,6 +65,16 @@ struct conv_params {
     int64_t icp = 0;
 };
 
+// The steps around the convolution that its ops take over
+struct fused_steps {
+    int64_t pad_left = 0;             // zeros before and after x (after Snake)
+    int64_t pad_right = 0;
+    ggml_tensor * alpha = nullptr;    // [IC] f32, with inv_alpha: x + sin(x * alpha)^2 * inv_alpha
+    ggml_tensor * inv_alpha = nullptr;
+    ggml_tensor * bias = nullptr;     // [OC] f32
+    ggml_tensor * residual = nullptr; // [T_out, OC] f32, added after the bias
+};
+
 #ifdef AUDIOCPP_CONV1D_AMX
 
 // On by default where the CPU has AMX-BF16 (core/amx.h); AUDIOCPP_HIFT_AMX=0 or AUDIOCPP_AMX=0 turns it off.
@@ -70,111 +83,14 @@ inline bool enabled() {
     return on;
 }
 
-constexpr int64_t T_PAD = 32;  // zero tail of xp, so a partial last time block may read past T_in
-
-__attribute__((target("avx512f,avx512bw,avx512bf16")))
-inline void prepare_op(ggml_tensor * dst, int ith, int nth, void *) {
-    const ggml_tensor * x = dst->src[0];  // [T_in, IC] f32
-    const int64_t T = x->ne[0], IC = x->ne[1];
-    const int64_t Tp = dst->ne[0] / 2, NP = dst->ne[1];
-    uint16_t * xp = (uint16_t *) dst->data;
-    const __m512i idx = _mm512_set_epi16(31, 15, 30, 14, 29, 13, 28, 12, 27, 11, 26, 10, 25, 9, 24, 8,
-                                         23, 7, 22, 6, 21, 5, 20, 4, 19, 3, 18, 2, 17, 1, 16, 0);
-    for (int64_t p = ith; p < NP; p += nth) {
-        const int64_t c0 = 2 * p, c1 = 2 * p + 1;
-        const float * a = c0 < IC ? (const float *) ((const char *) x->data + c0 * x->nb[1]) : nullptr;
-        const float * b = c1 < IC ? (const float *) ((const char *) x->data + c1 * x->nb[1]) : nullptr;
-        uint16_t * row = xp + p * Tp * 2;
-        int64_t t = 0;
-        if (a != nullptr && b != nullptr) {
-            for (; t + 16 <= T; t += 16) {
-                const __m256i va = (__m256i) _mm512_cvtneps_pbh(_mm512_loadu_ps(a + t));
-                const __m256i vb = (__m256i) _mm512_cvtneps_pbh(_mm512_loadu_ps(b + t));
-                const __m512i ab = _mm512_inserti64x4(_mm512_castsi256_si512(va), vb, 1);
-                _mm512_storeu_si512(row + 2 * t, _mm512_permutexvar_epi16(idx, ab));
-            }
-        }
-        for (; t < Tp; ++t) {
-            row[2 * t] = (a != nullptr && t < T) ? to_bf16(a[t]) : 0;
-            row[2 * t + 1] = (b != nullptr && t < T) ? to_bf16(b[t]) : 0;
-        }
-    }
+// AUDIOCPP_HIFT_AMX_FUSE=0 keeps padding, Snake, bias and residual as ggml ops around the convolution
+inline bool fuse_enabled() {
+    static const bool on = enabled() && core::amx::env_switch("AUDIOCPP_HIFT_AMX_FUSE") != core::amx::Switch::Off;
+    return on;
 }
 
-struct alignas(64) tile_cfg {
-    uint8_t  palette_id;
-    uint8_t  start_row;
-    uint8_t  reserved[14];
-    uint16_t colsb[16];
-    uint8_t  rows[16];
-};
-
-__attribute__((target("amx-tile,amx-bf16,avx512f")))
-inline void conv_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
-    const auto & cp = *(const conv_params *) userdata;
-    const ggml_tensor * xpt = dst->src[0];  // [2*Tp, ICp/2] bf16 bits
-    const ggml_tensor * wpt = dst->src[1];  // [k*ICp, OC] bf16
-    const uint16_t * xp = (const uint16_t *) xpt->data;
-    const uint16_t * wp = (const uint16_t *) wpt->data;
-    const int64_t Tp = xpt->ne[0] / 2, T_out = dst->ne[0], OC = dst->ne[1];
-    const int64_t K = cp.kernel, D = cp.dilation, ICp = cp.icp, Kw = K * ICp, IB = ICp / 32;
-
-    // same tile layout as ggml_tile_config_init() in ggml-cpu/amx/mmq.cpp
-    tile_cfg tc = {};
-    tc.palette_id = 1;
-    tc.rows[0] = 8;   tc.colsb[0] = 64;
-    tc.rows[1] = 8;   tc.colsb[1] = 64;
-    tc.rows[2] = 16;  tc.colsb[2] = 32;
-    tc.rows[3] = 16;  tc.colsb[3] = 32;
-    for (int i = 4; i < 8; ++i) {
-        tc.rows[i] = 16;
-        tc.colsb[i] = 64;
-    }
-    _tile_loadconfig(&tc);
-
-    alignas(64) float scratch[16 * 32];
-    const int64_t OB = OC / 16, TB = (T_out + 31) / 32, n_blocks = OB * TB;
-    const int64_t per = (n_blocks + nth - 1) / nth;
-    const int64_t b0 = ith * per, b1 = std::min(n_blocks, b0 + per);
-    for (int64_t blk = b0; blk < b1; ++blk) {
-        const int64_t o0 = (blk / TB) * 16, t0 = (blk % TB) * 32;
-        _tile_zero(4);
-        _tile_zero(5);
-        for (int64_t j = 0; j < K; ++j) {
-            const uint16_t * xj = xp + (t0 + j * D) * 2;
-            for (int64_t c = 0; c < IB; ++c) {
-                _tile_loadd(6, wp + o0 * Kw + j * ICp + c * 32, Kw * 2);
-                _tile_loadd(7, xj + c * 16 * Tp * 2, Tp * 4);
-                _tile_dpbf16ps(4, 6, 7);
-                _tile_loadd(7, xj + c * 16 * Tp * 2 + 32, Tp * 4);
-                _tile_dpbf16ps(5, 6, 7);
-            }
-        }
-        float * y = (float *) dst->data + o0 * T_out + t0;
-        if (t0 + 32 <= T_out) {
-            _tile_stored(4, y, T_out * 4);
-            _tile_stored(5, y + 16, T_out * 4);
-        } else {
-            _tile_stored(4, scratch, 32 * 4);
-            _tile_stored(5, scratch + 16, 32 * 4);
-            for (int r = 0; r < 16; ++r) {
-                std::memcpy(y + r * T_out, scratch + r * 32, (T_out - t0) * sizeof(float));
-            }
-        }
-    }
-    (void) Tp;
-}
-
-// y [T_out, OC] f32 = conv1d(x [T_in, IC] f32, packed weight [k*ICp, OC] bf16), stride 1, no padding
-inline ggml_tensor * build(ggml_context * ctx, ggml_tensor * x, ggml_tensor * wp, conv_params * cp, int64_t oc) {
-    const int64_t T_in = x->ne[0];
-    const int64_t T_out = T_in - (cp->kernel - 1) * cp->dilation;
-    ggml_tensor * prep_args[] = {x};
-    ggml_tensor * xp = ggml_custom_4d(ctx, GGML_TYPE_F16, 2 * (T_in + T_PAD), cp->icp / 2, 1, 1, prep_args, 1,
-                                      prepare_op, GGML_N_TASKS_MAX, nullptr);
-    ggml_tensor * conv_args[] = {xp, wp};
-    return ggml_custom_4d(ctx, GGML_TYPE_F32, T_out, oc, 1, 1, conv_args, 2, conv_op, GGML_N_TASKS_MAX, cp);
-}
+// y [T_out, OC] f32 = conv1d(x [T_in, IC] f32, packed weight [k*ICp, OC] bf16), stride 1, with the steps in f
+ggml_tensor * build(ggml_context * ctx, ggml_tensor * x, ggml_tensor * wp, conv_params * cp, int64_t oc, const fused_steps & f = {});
 
 #else
 
@@ -183,7 +99,11 @@ inline bool enabled() {
     return false;
 }
 
-inline ggml_tensor * build(ggml_context *, ggml_tensor *, ggml_tensor *, conv_params *, int64_t) {
+inline bool fuse_enabled() {
+    return false;
+}
+
+inline ggml_tensor * build(ggml_context *, ggml_tensor *, ggml_tensor *, conv_params *, int64_t, const fused_steps & = {}) {
     GGML_ABORT("conv1d_amx::build called without AMX support");
 }
 

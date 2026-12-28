@@ -583,6 +583,9 @@ endif()
 # conv1d_direct: the direct Conv1d / ConvTranspose1d custom op against the ggml im2col path
 add_engine_test(conv1d_direct_test tests/unittests/test_conv1d_direct.cpp)
 
+# conv1d_amx: the HiFT convolution with padding, Snake, bias and residual in its ops against separate ggml ops
+add_engine_test(conv1d_amx_test tests/unittests/test_conv1d_amx.cpp)
+
 # amx_mul_mat: MUL_MAT with Q8_0 weights in ggml's AMX buffer against a scalar reference
 # (it calls the CPU backend directly, which a build with loadable backends does not link)
 if (NOT GGML_BACKEND_DL)
