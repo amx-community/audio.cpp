@@ -9253,13 +9253,52 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
     }
 }
 
+// fork patch: the keys [*first, *last) that the mask leaves open for a single query row. The K/V cache of a decoder has
+// the capacity of the whole answer, and its unwritten tail is masked: split over the threads by capacity, that tail
+// leaves most of them without work. GGML_FA_SPLIT_VALID=0 returns the split by capacity.
+static void ggml_flash_attn_ext_open_keys(const ggml_tensor * dst, int64_t nek1, int64_t * first, int64_t * last) {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_FA_SPLIT_VALID");
+        return e == nullptr || strcmp(e, "0") != 0;
+    }();
+
+    *first = 0;
+    *last  = nek1;
+
+    const ggml_tensor * mask  = dst->src[3];
+    const ggml_tensor * sinks = dst->src[4];
+
+    // one mask row for all heads; the sinks go with the chunk that starts at key 0
+    if (!enabled || !mask || sinks || mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || mask->ne[3] != 1) {
+        return;
+    }
+
+    const ggml_fp16_t * mp = (const ggml_fp16_t *) mask->data;
+    const ggml_fp16_t closed = GGML_CPU_FP32_TO_FP16(-INFINITY);
+
+    int64_t end = nek1;
+    while (end > 0 && mp[end - 1] == closed) {
+        end--;
+    }
+    if (end == 0) {
+        return;
+    }
+    int64_t start = 0;
+    while (mp[start] == closed) {
+        start++;
+    }
+    *first = start;
+    *last  = end;
+}
+
 // Reduction function: combines partial results across KV chunks
 // Partials layout in wdata: [n_q_heads][n_chunks][2 + DV]
 static void ggml_flash_attn_ext_reduce_partials(
         const ggml_compute_params * params,
         ggml_tensor * dst,
         const int64_t n_chunks,
-        const int64_t chunk_size) {
+        const int64_t chunk_size,
+        const int64_t n_keys) {
 
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];
@@ -9267,7 +9306,6 @@ static void ggml_flash_attn_ext_reduce_partials(
 
     const int64_t DK        = k->ne[0];
     const int64_t DV        = v->ne[0];
-    const int64_t nek1      = k->ne[1];
     const int64_t n_q_heads = q->ne[2];
 
     const int ith = params->ith;
@@ -9295,7 +9333,7 @@ static void ggml_flash_attn_ext_reduce_partials(
         // Combine partials from all chunks
         for (int64_t chunk_idx = 0; chunk_idx < n_chunks; ++chunk_idx) {
             const int64_t ic_start = chunk_idx * chunk_size;
-            if (ic_start >= nek1) continue;
+            if (ic_start >= n_keys) continue;
 
             const float * partial   = partials_base + (q_head * n_chunks + chunk_idx) * partial_size;
             const float   M_chunk   = partial[0];
@@ -9381,19 +9419,23 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     const bool use_split_kv_path = !use_ref && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
 
     if (use_split_kv_path) {
-        const int64_t chunk_size = (nek1 + nth - 1) / nth;
+        int64_t key_first, key_last;
+        ggml_flash_attn_ext_open_keys(dst, nek1, &key_first, &key_last);
+
+        const int64_t n_keys     = key_last - key_first;
+        const int64_t chunk_size = (n_keys + nth - 1) / nth;
 
         // Partials buffer layout: [q_head][kv_chunk][M, S, VKQ]
         const int64_t partial_size  = 2 + DV;
         float *       partials_base = (float *) params->wdata + nth * (DK + 2*DV + CACHE_LINE_SIZE_F32);
 
-        const int64_t ic_start = ith * chunk_size;
-        const int64_t ic_end   = std::min(ic_start + chunk_size, nek1);
+        const int64_t ic_start = key_first + ith * chunk_size;
+        const int64_t ic_end   = std::min(ic_start + chunk_size, key_last);
 
         const int64_t partial_stride = nth * partial_size;
         float *       chunk_partials = partials_base + ith * partial_size;
 
-        if (ic_start < nek1) {
+        if (ic_start < key_last) {
             for (int64_t q_head = 0; q_head < neq2; q_head++) {
                 ggml_compute_forward_flash_attn_ext_f16_one_chunk(
                     params, dst, q_head, q_head + 1, ic_start, ic_end,
@@ -9408,7 +9450,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         }
 
         ggml_barrier(params->threadpool);
-        ggml_flash_attn_ext_reduce_partials(params, dst, nth, chunk_size);
+        ggml_flash_attn_ext_reduce_partials(params, dst, nth, chunk_size, n_keys);
     } else {
 
         // total rows in q
