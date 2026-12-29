@@ -3,6 +3,7 @@
 #include "engine/framework/core/attention_fallback.h"
 #include "engine/framework/core/backend.h"
 #include "engine/framework/debug/profiler.h"
+#include "engine/framework/debug/trace.h"
 #include "engine/framework/rknn/engine.h"
 #include "engine/framework/runtime/errors.h"
 #include "engine/framework/runtime/options.h"
@@ -834,12 +835,28 @@ runtime::AudioBuffer Qwen3TTSSession::generate_audio(
     return audio;
 }
 
+runtime::TaskRequest Qwen3TTSSession::with_normalized_text(const runtime::TaskRequest & request) {
+    auto out = request;
+    const auto enabled = runtime::find_option(request.options, {"text_normalization"});
+    if (!request.text_input.has_value() || !enabled || !runtime::parse_bool_option(*enabled, "text_normalization")) {
+        return out;
+    }
+    const auto language = runtime::find_option(request.options, {"language"}).value_or(request.text_input->language);
+    const auto start = Clock::now();
+    out.text_input->text = text_normalizer_.normalize(request.text_input->text, language);
+    out.options["text_normalization"] = "false";
+    debug::timing_log_scalar("qwen3_tts.text_normalization_ms", engine::debug::elapsed_ms(start));
+    debug::trace_log_scalar("qwen3_tts.text_normalization.text", out.text_input->text);
+    return out;
+}
+
 runtime::TaskResult Qwen3TTSSession::synthesize(
-    const runtime::TaskRequest & request,
+    const runtime::TaskRequest & raw_request,
     bool streaming,
     int64_t default_text_chunk_size) {
     require_prepared("Qwen3 TTS run");
     const auto wall_start = Clock::now();
+    const auto request = with_normalized_text(raw_request);
     const int64_t stream_frames = streaming
         ? runtime::parse_int_option(request.options, {"stream_frames_per_event"}).value_or(12) : 0;
     if (streaming && stream_frames <= 0) {
@@ -1064,7 +1081,7 @@ std::vector<std::exception_ptr> Qwen3TTSSession::synthesize_batch(
     for (size_t index = 0; index < requests.size(); ++index) {
         try {
             auto & request = pending[index];
-            request.chunks = runtime::chunk_text_request(requests[index],
+            request.chunks = runtime::chunk_text_request(with_normalized_text(requests[index]),
                 engine::text::parse_text_chunk_size_override(requests[index].options).value_or(default_text_chunk_size));
             request.audio.resize(request.chunks.size());
             request.codes.resize(request.chunks.size());

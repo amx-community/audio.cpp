@@ -3,6 +3,7 @@
 #include "engine/framework/runtime/cache_slots.h"
 #include "engine/framework/runtime/session_base.h"
 #include "engine/framework/runtime/streaming_audio.h"
+#include "engine/framework/text/language_normalizer.h"
 #include "engine/framework/runtime/streaming_tts_session.h"
 #include "engine/models/qwen3_tts/assets.h"
 #include "engine/models/qwen3_tts/prompt_tts_voice_clone.h"
@@ -67,6 +68,8 @@ private:
     };
 
     Qwen3TTSRequest make_request(const runtime::TaskRequest & request) const;
+    // The request after text_normalization, with that option turned off: a request is normalized once.
+    runtime::TaskRequest with_normalized_text(const runtime::TaskRequest & request);
     runtime::TaskResult synthesize(const runtime::TaskRequest & request, bool streaming, int64_t default_text_chunk_size);
     // Generates the text chunks of all requests in shared batches. A request is delivered when its last chunk is ready;
     // one that fails leaves its exception in the returned list, at its index.
@@ -111,6 +114,7 @@ private:
     bool mem_saver_ = false;
     // Voice the concatenated codes of all text chunks in one decode pass; false voices each chunk.
     bool stitch_decode_ = false;
+    engine::text::LanguageNormalizer text_normalizer_;
     // Offline cloning: keep the decoder state after the reference instead of decoding the reference on every request.
     bool reference_decoder_cache_ = false;
     // Sequences generated together: requests of run_batch(), text chunks of one offline request. 1 is no batching.
