@@ -73,32 +73,55 @@ bool is_russian_vowel(char32_t c) {
     return vowels.find(c) != std::u32string::npos;
 }
 
-// A piece between two control tokens. The stage reads it as a text of its own, so the capital letter and the full stop it
-// gives a sentence are taken back where the piece is not one.
-std::string normalize_piece(const Normalize & normalize, const std::string & text, bool first, bool last) {
+bool is_spoken(char32_t c) {
+    return is_russian_letter(c) || is_ascii_alnum(c);
+}
+
+bool ends_sentence(char32_t c) {
+    return c == U'.' || c == U'!' || c == U'?' || c == U'…';
+}
+
+// How much of a piece after a token belongs to the words before it: ", ", "... ", "». ", " - ".
+size_t closing_punctuation(const std::u32string & text) {
+    static const std::u32string marks = U".,;:!?…)»”’\"";
+    static const std::u32string dashes = U"-–—";
+    size_t end = 0;
+    while (end < text.size() &&
+           (is_space(text[end]) || marks.find(text[end]) != std::u32string::npos ||
+            (dashes.find(text[end]) != std::u32string::npos && end + 1 < text.size() && is_space(text[end + 1])))) {
+        ++end;
+    }
+    return end;
+}
+
+// A piece between two control tokens. The stage reads it as a text of its own, so what it changes at the edges is taken
+// back where the piece is not a sentence: the punctuation in front, the capital letter and the full stop.
+// sentence_begin: the words before the piece ended a sentence, or there are none.
+std::string normalize_piece(const Normalize & normalize, const std::string & text, bool first, bool last, bool sentence_begin) {
     const auto in = utf8_to_utf32(text);
-    const auto core = trimmed(in, 0, in.size());
-    if (std::none_of(core.begin(), core.end(), [](char32_t c) {
-            return is_russian_letter(c) || is_ascii_alnum(c);
-        })) {
+    const auto lead = first ? 0 : closing_punctuation(in);
+    sentence_begin = sentence_begin || std::any_of(in.begin(), in.begin() + static_cast<std::ptrdiff_t>(lead), ends_sentence);
+    const auto core = trimmed(in, lead, in.size());
+    const auto spoken = std::find_if(core.begin(), core.end(), is_spoken);
+    if (spoken == core.end()) {
         return text;
     }
     auto out = utf8_to_utf32(normalize(utf32_to_utf8(core)));
     if (out.empty()) {
         return text;
     }
-    if (!first && is_russian_letter(core.front()) && !is_russian_capital(core.front())) {
+    const bool capital = is_russian_capital(*spoken);
+    if ((!first && is_russian_letter(*spoken) && !capital) || (!sentence_begin && !capital)) {
         out.front() = russian_lower(out.front());
     }
-    static const std::u32string ends = U".!?…";
     static const std::u32string clause_ends = U",;:";
-    if (!last && out.back() == U'.' && ends.find(core.back()) == std::u32string::npos) {
+    if (!last && out.back() == U'.' && !ends_sentence(core.back())) {
         out.pop_back();
         if (clause_ends.find(core.back()) != std::u32string::npos) {
             out += core.back();
         }
     }
-    const auto begin = std::find_if_not(in.begin(), in.end(), is_space);
+    const auto begin = first ? std::find_if_not(in.begin(), in.end(), is_space) : in.begin() + static_cast<std::ptrdiff_t>(lead);
     const auto end = std::find_if_not(in.rbegin(), in.rend(), is_space).base();
     return utf32_to_utf8(std::u32string(in.begin(), begin) + out + std::u32string(end, in.end()));
 }
@@ -131,6 +154,7 @@ std::string normalize_around_markup(const Normalize & normalize, const std::stri
         return normalize(text);
     }
     std::string out;
+    bool sentence_begin = true;
     for (size_t begin = 0; begin < text.size();) {
         size_t at = std::string::npos;
         size_t size = 0;
@@ -143,7 +167,11 @@ std::string normalize_around_markup(const Normalize & normalize, const std::stri
         }
         const bool last = at == std::string::npos;
         const auto end = last ? text.size() : at;
-        out += normalize_piece(normalize, text.substr(begin, end - begin), begin == 0, last);
+        const auto piece = text.substr(begin, end - begin);
+        out += normalize_piece(normalize, piece, begin == 0, last, sentence_begin);
+        const auto read = utf8_to_utf32(piece);
+        const auto end_of_piece = std::find_if(read.rbegin(), read.rend(), [](char32_t c) { return is_spoken(c) || ends_sentence(c); });
+        sentence_begin = end_of_piece == read.rend() ? sentence_begin : ends_sentence(*end_of_piece);
         if (last) {
             break;
         }

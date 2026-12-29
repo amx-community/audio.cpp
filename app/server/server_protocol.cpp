@@ -74,6 +74,12 @@ engine::runtime::TaskRequest apply_default_request_options(
     engine::runtime::TaskRequest request) {
   if (!default_options.empty()) {
     auto options = default_options;
+    // The language field of the request is a request value too: a configured
+    // default must not win over it.
+    if (options.count("language") != 0 && request.text_input.has_value() &&
+        !request.text_input->language.empty()) {
+      options["language"] = request.text_input->language;
+    }
     for (auto &[key, value] : request.options) {
       options[key] = std::move(value);
     }

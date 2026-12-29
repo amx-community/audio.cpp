@@ -163,7 +163,7 @@ These sampling controls are shared by the Qwen3 TTS Base, VoiceDesign, and Custo
 | `text_conditioning_mode` | `prefill` or `incremental` | `prefill` | With `x_vector_only_mode=true`: `prefill` places the whole text in the prompt; `incremental` places its first token there and feeds the rest one token per generated frame, which is the layout Python `generate_voice_clone` uses by default (`non_streaming_mode=False`). ICL prompts always interleave the text with the reference codes, and VoiceDesign and CustomVoice always prefill it; the option is rejected for them. |
 | `stream_frames_per_event` | positive integer | `12` | Codec frames per fixed event, or the maximum for growing events. Smaller values reduce chunk latency but increase decoding overhead. Ignored offline. |
 | `stream_chunk_policy` | `grow` or `fixed` | `grow` | Grow from one frame to the configured maximum, or emit fixed-size chunks. Ignored offline. |
-| `text_normalization` | bool | `false`; `true` with `qwen3_tts.text_normalizer` (fork) | Rewrite numbers, dates, money and units of the text as words with the [shared text normalization](../framework/text_normalization.md) of the request `language`. The text is unchanged when the language is `auto` or has no pack (Portuguese). The reference transcript is not touched. |
+| `text_normalization` | bool | `false`; `true` with a normalizer chosen for any language (fork) | Rewrite numbers, dates, money and units of the text as words with the [shared text normalization](../framework/text_normalization.md) of the request `language`. The text is unchanged when the language is `auto` or has no pack (Portuguese). The reference transcript is not touched. A chosen normalizer may also know its language by the text. |
 
 ### Session Options (use with `--session-option`)
 
@@ -185,9 +185,7 @@ In server configs, put the same keys and values in the model's `session_options`
 | `qwen3_tts.mem_saver` | bool | `false` | Release the talker cached-step graph after each request. Voice-prompt, prefill, code-predictor, and speech-decoder caches remain reusable. |
 | `qwen3_tts.lora` | adapter directory or checkpoint file | not set | Load a PEFT Talker/Subtalker adapter at session creation. Keep `adapter_config.json` beside its weights. A trained custom voice may also provide `speaker_embedding` and `tts_config.json` sidecars; select its name with `voice_id`. |
 | `qwen3_tts.lora_scale` | finite float | `1` | Strength multiplier applied after the adapter's alpha/r scaling. Speaker embedding replacements are not scaled. |
-| `qwen3_tts.text_normalizer` | `gigaedge_tts` | not set | (fork) A normalizer used in place of the built-in language pack for the texts it accepts, see [Russian stress marks](#russian-stress-marks). |
-| `qwen3_tts.text_normalizer_path` | GigaEdge TTS GGUF | not set | (fork) Model file of `text_normalizer`. |
-| `qwen3_tts.text_normalizer_data_path` | directory | not set | (fork) The optional `yo.dict` and `morph.dict`, see [GigaEdge TTS](gigaedge_tts.md). |
+| `qwen3_tts.text_normalizers` | JSON object | the `text_normalizers` of the server config, else not set | (fork) The [text normalizer of each language](../framework/text_normalization.md#choosing-the-normalizer-of-a-language), in place of its built-in pack. See [Russian stress marks](#russian-stress-marks). |
 | `qwen3_tts.perf_mode` | `off`, `flash_attention`, `cuda_perf` | `off` | Preset. `off` keeps normal defaults; `flash_attention` selects flash attention. `cuda_perf` also selects packing, optimized cache writes, F16 KV and convolution weights, stateful streaming decoding, and KV alignment 256. Explicit options override the preset. |
 | `qwen3_tts.attention` | `mixed`, `auto`, `eager`, `flash` | `mixed` | `mixed` uses manual prefill and contiguous-K/V flash cached decoding for the talker and code predictor, with eager speech tokenization. `auto` uses the shared backend policy; `eager` disables flash; `flash` uses flash with K/V views. Explicit values override the preset; `cuda_perf` selects `flash`. |
 | `qwen3_tts.activation_type` | `f32`, `bf16` | `f32` | `bf16` applies reference-style BF16 activation rounding to text projection, talker and code predictor. Weight storage is unchanged. Independent of `perf_mode`; may change the designed voice and does not guarantee token parity with PyTorch or Flash Attention 2. Validated on CUDA. |
@@ -227,16 +225,20 @@ Fork only. The original weights guess Russian stress and often guess wrong. Two 
    or more vowels gets the mark.
 
 ```json
-"session_options": {
-  "qwen3_tts.lora": "adapters/ru-stress-cf",
-  "qwen3_tts.text_normalizer": "gigaedge_tts",
-  "qwen3_tts.text_normalizer_path": "models/gigaedge-tts-f32.gguf"
+{
+  "text_normalizers": {
+    "ru": { "name": "gigaedge_tts", "path": "models/gigaedge-tts-f32.gguf" }
+  },
+  "models": [
+    { "id": "qwen3_tts", "family": "qwen3_tts", "path": "models/qwen3-tts-1.7b-base.gguf", "task": "clon", "mode": "offline",
+      "session_options": { "qwen3_tts.lora": "adapters/ru-stress-cf" } }
+  ]
 }
 ```
 
 Without the adapter the marks make the original weights misread words. The normalizer replaces the built-in Russian pack of the
 [shared text normalization](../framework/text_normalization.md), and `text_normalization` is then on by default for every
-request; `text_normalization=false` turns it off for one. Texts in other languages go to their packs. It runs when the request's `language` is
+request; `text_normalization=false` turns it off for one. Every other language keeps its pack. It runs when the request's `language` is
 Russian, or when it is empty or `Auto` and all Cyrillic letters of the text are Russian. A mark in the input, U+0301 after a
 vowel or `+` before it, wins over the normalizer.
 

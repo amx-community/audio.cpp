@@ -3,7 +3,6 @@
 #include "engine/framework/runtime/errors.h"
 #include "engine/framework/runtime/options.h"
 #include "engine/framework/text/TN/languages.h"
-#include "engine/framework/text/language.h"
 
 #include <optional>
 #include <stdexcept>
@@ -14,20 +13,6 @@ namespace engine::text {
 namespace {
 
 namespace tn = normalization;
-
-// The tag of the pack; empty when there is none to choose.
-std::string pack_tag(const std::string & language) {
-    const auto key = language_key(language);
-    if (key.empty() || key == "auto") {
-        return {};
-    }
-    try {
-        auto tag = resolve_language(language, LanguageFormat::ISO2);
-        return tn::has_language(tag) ? tag : std::string();
-    } catch (const std::invalid_argument &) {
-        return {};
-    }
-}
 
 tn::Rule markup_rule(std::vector<std::string> tokens) {
     constexpr int kPriority = 1000;
@@ -50,38 +35,58 @@ tn::Rule markup_rule(std::vector<std::string> tokens) {
 
 LanguageNormalizer::LanguageNormalizer(std::vector<std::string> markup) : markup_(std::move(markup)) {}
 
-void LanguageNormalizer::use(std::unique_ptr<TextNormalizer> normalizer) {
-    normalizer_ = std::move(normalizer);
+void LanguageNormalizer::use(TextNormalizers normalizers) {
+    normalizers_ = std::move(normalizers);
+}
+
+TextNormalizer * LanguageNormalizer::normalizer_for(const std::string & text, const std::string & language) const {
+    const auto tag = language_tag(language);
+    for (const auto & [key, normalizer] : normalizers_) {
+        if ((tag.empty() || tag == key) && normalizer->accepts(language, text)) {
+            return normalizer.get();
+        }
+    }
+    return nullptr;
 }
 
 bool LanguageNormalizer::enabled(const std::unordered_map<std::string, std::string> & request_options) const {
     const auto value = runtime::find_option(request_options, {"text_normalization"});
-    return value ? runtime::parse_bool_option(*value, "text_normalization") : normalizer_ != nullptr;
+    return value ? runtime::parse_bool_option(*value, "text_normalization") : !normalizers_.empty();
 }
 
-std::string LanguageNormalizer::normalize(const std::string & text, const std::string & language) {
-    if (normalizer_ != nullptr && normalizer_->accepts(language, text)) {
-        auto out = normalizer_->normalize(text, markup_);
-        return out.empty() ? text : out;
-    }
-    const auto tag = pack_tag(language);
-    if (tag.empty()) {
-        return text;
-    }
-    auto found = frontends_.find(tag);
-    if (found == frontends_.end()) {
-        auto pack = tn::make_language(tag);
-        if (!markup_.empty()) {
-            pack.add_rules({markup_rule(markup_)});
+bool LanguageNormalizer::asked(const std::unordered_map<std::string, std::string> & request_options) {
+    return runtime::find_option(request_options, {"text_normalization"}).has_value();
+}
+
+std::string LanguageNormalizer::normalize(const std::string & text, const std::string & language, bool asked) {
+    const auto refused = [&](const std::exception & error) {
+        if (asked) {
+            throw runtime::InvalidRequestError(std::string("text_normalization: ") + error.what());
         }
-        found = frontends_.try_emplace(tag, std::move(pack)).first;
-    }
+        return text;
+    };
     try {
+        if (auto * normalizer = normalizer_for(text, language)) {
+            auto out = normalizer->normalize(text, markup_);
+            return out.empty() ? text : out;
+        }
+        const auto tag = language_tag(language);
+        if (!tn::has_language(tag)) {
+            return text;
+        }
+        auto found = frontends_.find(tag);
+        if (found == frontends_.end()) {
+            auto pack = tn::make_language(tag);
+            if (!markup_.empty()) {
+                pack.add_rules({markup_rule(markup_)});
+            }
+            found = frontends_.try_emplace(tag, std::move(pack)).first;
+        }
         return found->second.normalize(tn::normalize_unicode(text, tn::UnicodeForm::NFC));
     } catch (const std::invalid_argument & error) {
-        throw runtime::InvalidRequestError(std::string("text_normalization: ") + error.what());
+        return refused(error);
     } catch (const std::out_of_range & error) {
-        throw runtime::InvalidRequestError(std::string("text_normalization: ") + error.what());
+        return refused(error);
     }
 }
 

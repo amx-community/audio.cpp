@@ -26,6 +26,45 @@ Preparation operates on the supplied text. TN protection applies only during
 recognition. Pass only ordinary text to preparation if annotations must remain
 byte-exact.
 
+## Choosing the normalizer of a language
+
+Fork only. By default the built-in pack of a language reads it. A server config can hand a language to another normalizer,
+once for all its models; the languages it does not name keep their packs:
+
+```json
+{
+  "text_normalizers": {
+    "ru": { "name": "gigaedge_tts", "path": "models/gigaedge-tts-f32.gguf", "data_path": "models/text-ru" }
+  }
+}
+```
+
+| Key | Meaning |
+| --- | --- |
+| language | A code or a name: `ru`, `ru-RU`, `Russian`. |
+| `name` | A normalizer of this build, or `builtin` for the pack. An object with a name alone may be written as the name: `"ru": "builtin"`. |
+| `path` | Its model file. A relative path starts at the config file. |
+| `data_path` | Its optional data directory. |
+
+- The families that use it are `qwen3_tts` and `cosyvoice3`; the others ignore it.
+- One model can differ from the server: `"session_options": {"qwen3_tts.text_normalizers": {"ru": "builtin"}}`. The CLI takes
+  the same object as a string: `--session-option 'qwen3_tts.text_normalizers={"ru":{"name":"gigaedge_tts","path":"..."}}'`.
+  Paths there start at the working directory.
+- With a normalizer chosen, `text_normalization` is on by default for every language; a request turns it off with
+  `text_normalization=false`. Without one nothing changes: the option stays off by default.
+- A text that cannot be read, such as a number too long for the pack, is spoken as it is. Only a request that sets
+  `text_normalization=true` itself gets an error.
+- The request's `language` picks the normalizer. When it is empty or `auto`, a chosen normalizer may still know its language
+  by the text; the packs do not guess.
+- An unknown name, or a language the normalizer cannot read, stops the model from loading.
+
+| `name` | Languages | Model file | Notes |
+| --- | --- | --- | --- |
+| `gigaedge_tts` | `ru` | a [GigaEdge TTS](../models/gigaedge_tts.md) GGUF, whole or its text part alone | Numbers agree with the sentence, homographs, stress marks (U+0301). `data_path`: `yo.dict` and `morph.dict`. |
+
+To add one, implement `TextNormalizer` from `framework/text/text_normalizer.h` and call `register_text_normalizer` with its name
+and languages.
+
 ## Adding a language pack
 
 Derive from `LanguagePack` in `framework/text/TN/language_pack.h`. Implement

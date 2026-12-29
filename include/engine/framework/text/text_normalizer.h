@@ -1,21 +1,24 @@
 #pragma once
 
 #include "engine/framework/core/backend.h"
+#include "engine/framework/io/json.h"
 #include "engine/framework/runtime/session.h"
 
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
 
 namespace engine::text {
 
-// A normalizer used in place of the built-in pack of a language. A model family or a library offers it by name.
+// A normalizer that reads a language in place of its built-in pack. A model family or a library offers it by name.
 class TextNormalizer {
 public:
     virtual ~TextNormalizer() = default;
-    // Whether it takes this text. language: as in the request, so it may be empty or "auto".
+    // Whether it takes this text; the built-in pack reads the rest. language: as in the request, so when it is empty or
+    // "auto" the normalizer tells its own language by the text.
     virtual bool accepts(const std::string & language, const std::string & text) const = 0;
     // markup: the control tokens of the model that will read the text; they come back untouched.
     virtual std::string normalize(const std::string & text, const std::vector<std::string> & markup) = 0;
@@ -27,13 +30,22 @@ struct TextNormalizerConfig {
     core::BackendConfig backend;     // of the session that asks
 };
 using TextNormalizerFactory = std::function<std::unique_ptr<TextNormalizer>(const TextNormalizerConfig & config)>;
+using TextNormalizers = std::map<std::string, std::unique_ptr<TextNormalizer>>; // by language_tag()
+
+// The key of a language: its ISO 639-1 code where it has one. Empty for an empty language and "auto".
+std::string language_tag(const std::string & language);
 
 // A build may leave a family out, so families register themselves here and need no link dependency on each other.
-void register_text_normalizer(const std::string & name, TextNormalizerFactory factory);
-std::unique_ptr<TextNormalizer> make_text_normalizer(const std::string & name, const TextNormalizerConfig & config);
+// languages: the codes it can read.
+void register_text_normalizer(const std::string & name, std::vector<std::string> languages, TextNormalizerFactory factory);
 
-// The normalizer named by the session options <family>.text_normalizer, .text_normalizer_path and
-// .text_normalizer_data_path; nullptr when none is named.
-std::unique_ptr<TextNormalizer> text_normalizer_from_options(const runtime::SessionOptions & options, const std::string & family);
+// {"<language>": "<name>"} or {"<language>": {"name": ..., "path": ..., "data_path": ...}}. The name "builtin" is the
+// built-in pack. Relative paths are resolved against base; empty: left as they are.
+std::map<std::string, runtime::TextNormalizerChoice> parse_text_normalizers(
+    const io::json::Value & value, const std::filesystem::path & base = {});
+
+// The normalizers of a session: SessionOptions::text_normalizers, and over them, language by language, the session option
+// <family>.text_normalizers (the same JSON object as a string).
+TextNormalizers make_text_normalizers(const runtime::SessionOptions & options, const std::string & family);
 
 }  // namespace engine::text

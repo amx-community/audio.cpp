@@ -338,6 +338,7 @@ void ParallelServerState::validate_replacement_slots(
         options.backend.device = candidate.config.device.value_or(config_.device);
         options.backend.threads = config_.threads;
         options.options = candidate.config.session_options;
+        options.text_normalizers = config_.text_normalizers;
         auto primary = source->create_task_session(candidate.task, options);
         if (!primary) {
             throw std::runtime_error("model returned a null task session: " + candidate.registered_id);
@@ -814,6 +815,7 @@ void ParallelServerState::ensure_model_loaded_locked(LoadedModel & model) {
     session_options.backend.device = model.config.device.value_or(config_.device);
     session_options.backend.threads = config_.threads;
     session_options.options = model.config.session_options;
+    session_options.text_normalizers = config_.text_normalizers;
 
     engine::debug::trace_log_scalar("server.model.id", model.config.id);
     engine::debug::trace_log_scalar("server.model.path", model.config.path.string());

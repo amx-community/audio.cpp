@@ -77,9 +77,15 @@
         "required": false
       },
       {
+        "name": "language",
+        "type": "string",
+        "description": "Language of the text, a code or a name; used only by text normalization.",
+        "required": false
+      },
+      {
         "name": "text_normalization",
         "type": "bool",
-        "description": "Rewrite numbers, dates, money and units of the synthesis text as words with the shared text normalization of the request language. Needs a language with a pack; the text is unchanged when the language is auto, not set or has none (Cantonese). Control tokens, the text up to <|endofprompt|> and the reference transcript are not touched. Default false.",
+        "description": "Rewrite numbers, dates, money and units of the synthesis text as words with the shared text normalization of the request language. Needs a language with a pack; the text is unchanged when the language is auto, not set or has none (Cantonese). Control tokens, the text up to <|endofprompt|> and the reference transcript are not touched. Default false; (fork) true with a normalizer chosen in text_normalizers, which may also know its language by the text.",
         "required": false,
         "default": false
       },
@@ -160,21 +166,9 @@
         "default": 1.0
       },
       {
-        "name": "text_normalizer",
+        "name": "text_normalizers",
         "type": "string",
-        "description": "(fork) A normalizer used in place of the built-in language pack for the texts it accepts: gigaedge_tts (Russian: agreement of numbers with the sentence, stress marks). With it text_normalization is on by default. Default: not set.",
-        "required": false
-      },
-      {
-        "name": "text_normalizer_path",
-        "type": "path",
-        "description": "(fork) Model file of text_normalizer; for gigaedge_tts a GigaEdge TTS GGUF.",
-        "required": false
-      },
-      {
-        "name": "text_normalizer_data_path",
-        "type": "path",
-        "description": "(fork) Optional data directory of text_normalizer; for gigaedge_tts yo.dict and morph.dict. Default: not set.",
+        "description": "(fork) JSON object: the text normalizer of each language, in place of its built-in pack, for example {\"ru\": {\"name\": \"gigaedge_tts\", \"path\": \"gigaedge-tts-f32.gguf\"}}. With one text_normalization is on by default. Default: the text_normalizers of the server config, else the built-in packs.",
         "required": false
       },
       {

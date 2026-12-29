@@ -104,7 +104,8 @@ Templates apply to text-to-speech and cloning, not voice conversion.
 | `reference_text` | text | empty | Transcript for prompt audio. |
 | `template_name` | `zero_shot`, `cross_lingual`, `instruct` | `zero_shot` | Request template. |
 | `instruct` | text | empty | Instruction text for `instruct` mode. Legacy `instruction` remains accepted. |
-| `text_normalization` | bool | `false`; `true` with `cosyvoice3.text_normalizer` (fork) | Rewrite numbers, dates, money and units of the text as words with the [shared text normalization](../framework/text_normalization.md) of the request `language`. The text is unchanged when the language is not set, is `auto` or has no pack (Cantonese). Control tokens (`[breath]`, `<strong>`), everything up to `<\|endofprompt\|>` and `reference_text` are not touched. |
+| `language` | code or name | empty | Language of the text, a code or a name; used only by text normalization. `--language` and the `language` field of a server request set it too. |
+| `text_normalization` | bool | `false`; `true` with a normalizer chosen for any language (fork) | Rewrite numbers, dates, money and units of the text as words with the [shared text normalization](../framework/text_normalization.md) of the request `language`. The text is unchanged when the language is not set, is `auto` or has no pack (Cantonese). Control tokens (`[breath]`, `<strong>`), everything up to `<\|endofprompt\|>` and `reference_text` are not touched. A chosen normalizer may also know its language by the text. |
 | `text_chunk_size` | integer > 0 | `600` | Long-form text chunk size. |
 | `text_chunk_mode` | `default`, `tag_aware`, `japanese`, `endline` | `default` | Framework text chunk mode. |
 | `max_tokens` | `-1` or integer > 0 | `-1` | Automatic maximum: 20 times the target text token count. |
@@ -125,9 +126,7 @@ For example, add `--request-option speed=1.2` for faster speech. Speed does not 
 | `cosyvoice3.reference_cache_slots` | integer >= 0 | `4` | Prepared reference-audio cache slots. |
 | `cosyvoice3.lora` | adapter directory or file | not set | PEFT LoRA, or a native checkpoint containing `lora_weights.pt`, `config.json`, `speech_embedding.pt`, and `llm_decoder.pt`. Only LLM weights are adapted. |
 | `cosyvoice3.lora_scale` | finite float | `1` | Multiplier for alpha/r. Full embedding/head replacements are not scaled. |
-| `cosyvoice3.text_normalizer` | `gigaedge_tts` | not set | (fork) A normalizer used in place of the built-in language pack for the texts it accepts. `gigaedge_tts` reads Russian and marks the stress with U+0301; the original weights read these marks, no adapter is needed. See [Qwen3-TTS](qwen3_tts.md#russian-stress-marks). The text between two control tokens is read on its own, without the rest of its sentence. `text_chunk_size` counts the normalized text, marks included. |
-| `cosyvoice3.text_normalizer_path` | GigaEdge TTS GGUF | not set | (fork) Model file of `text_normalizer`. |
-| `cosyvoice3.text_normalizer_data_path` | directory | not set | (fork) The optional `yo.dict` and `morph.dict`. |
+| `cosyvoice3.text_normalizers` | JSON object | the `text_normalizers` of the server config, else not set | (fork) The [text normalizer of each language](../framework/text_normalization.md#choosing-the-normalizer-of-a-language), in place of its built-in pack. With `gigaedge_tts` for `ru` the stress is marked with U+0301; the original weights read these marks, no adapter is needed. The text between two control tokens is read on its own, without the rest of its sentence. `text_chunk_size` counts the normalized text, marks included. |
 | `cosyvoice3.mem_saver` | bool | `false` | Release cached runtime graphs after request phases. |
 | `cosyvoice3.exec_plan` | JSON object | `{}` | Component execution plans. The only component is `flow`; see the RKNN section. |
 | `cosyvoice3.conv1d_direct` | `auto`, `off`, `scalar`, `avx2`, `avx512` | `auto` | HiFT vocoder convolutions through the direct CPU kernels; see "HiFT vocoder on CPU". |

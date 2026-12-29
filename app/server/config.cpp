@@ -5,6 +5,7 @@
 #include "../cli/request.h"
 
 #include "engine/framework/io/json.h"
+#include "engine/framework/text/text_normalizer.h"
 
 #include <algorithm>
 #include <cmath>
@@ -302,7 +303,9 @@ ServerConfig parse_server_config(const std::filesystem::path & path, bool parall
     config.device = engine::io::json::optional_i32(root, "device", config.device);
     config.threads = engine::io::json::optional_i32(root, "threads", config.threads);
     config.lazy_load = engine::io::json::optional_bool(root, "lazy_load", config.lazy_load);
-    config.eager_load_thread = engine::io::json::optional_bool(root, "eager_load_thread", config.eager_load_thread);
+    if (root.find("eager_load_thread") != nullptr) {
+        config.eager_load_thread = engine::io::json::optional_bool(root, "eager_load_thread", false);
+    }
     config.log_request_body = engine::io::json::optional_bool(root, "log_request_body", config.log_request_body);
     if (const auto * value = root.find("max_request_body_bytes")) {
         config.max_request_body_bytes = parse_max_request_body_bytes(*value);
@@ -333,6 +336,9 @@ ServerConfig parse_server_config(const std::filesystem::path & path, bool parall
         const auto & selection = value->as_string();
         config.model_spec_override = selection == "embedded"
             ? std::filesystem::path(selection) : resolve_path(base, selection);
+    }
+    if (const auto * value = root.find("text_normalizers")) {
+        config.text_normalizers = engine::text::parse_text_normalizers(*value, base);
     }
     if (const auto * value = root.find("default_session_options")) {
         if (!value->is_object()) {

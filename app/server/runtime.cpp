@@ -272,7 +272,7 @@ void ServerState::load_models() {
                           << "' registered but not loaded (max_loaded_models="
                           << config_.max_loaded_models << " reached); it loads on first use\n";
             } else {
-                if (config_.eager_load_thread) {
+                if (loads_on_temporary_thread(config_)) {
                     // Let libgomp release the loader's workers before serving requests.
                     // Wait here to preserve startup order and propagate load errors.
                     std::async(std::launch::async, [&] { ensure_model_loaded_locked(*loaded); }).get();
@@ -768,6 +768,7 @@ void ServerState::ensure_model_loaded_locked(LoadedModel & model) {
     session_options.backend.device = model.config.device.value_or(config_.device);
     session_options.backend.threads = config_.threads;
     session_options.options = model.config.session_options;
+    session_options.text_normalizers = config_.text_normalizers;
 
     engine::debug::trace_log_scalar("server.model.id", model.config.id);
     engine::debug::trace_log_scalar("server.model.path", model.config.path.string());

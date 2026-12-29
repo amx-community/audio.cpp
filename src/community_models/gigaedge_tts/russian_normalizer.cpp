@@ -111,7 +111,7 @@ private:
 }  // namespace
 
 void register_russian_normalizer() {
-    text::register_text_normalizer("gigaedge_tts", [](const text::TextNormalizerConfig & config) {
+    text::register_text_normalizer("gigaedge_tts", {"ru"}, [](const text::TextNormalizerConfig & config) {
         return std::unique_ptr<text::TextNormalizer>(new GigaEdgeRussianNormalizer(config));
     });
 }

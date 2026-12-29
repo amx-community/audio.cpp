@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -9,6 +10,7 @@
 
 #include "engine/framework/core/backend.h"
 #include "engine/framework/audio/output_processing.h"
+#include "engine/framework/runtime/session.h"
 
 #include "frontend.h"
 #include "http.h"
@@ -94,7 +96,7 @@ struct ServerConfig {
     std::optional<std::string> device_name;
     int threads = 4;
     bool lazy_load = false;
-    bool eager_load_thread = false;
+    std::optional<bool> eager_load_thread; // not set (fork): on where it applies, the serial CPU server
     bool log_request_body = false;
     uint64_t max_request_body_bytes = kDefaultMaxRequestBodyBytes;
     // A single model runs one request at a time (serialized on model.mutex). If a
@@ -148,6 +150,8 @@ struct ServerConfig {
     // the configured models and the ones loaded later through POST /v1/models/load
     // (the WebUI). Keys are family-qualified, e.g. "irodori_tts.mem_saver".
     std::unordered_map<std::string, std::string> default_session_options;
+    // Which normalizer reads which language, for every model that normalizes text by language.
+    std::map<std::string, engine::runtime::TextNormalizerChoice> text_normalizers;
     // Voice library shared across all TTS models: *.wav files plus a `prompt_text`
     // mapping file (<basename>|<transcript>). A request `voice` name that is not a
     // model preset resolves to <voice_dir>/<name>.wav as the cloning reference.
@@ -176,6 +180,10 @@ ServerConfig load_server_config(
 // Startup-only model overrides. No model flags leaves the configuration untouched.
 // A multi-model configuration requires --model-id to select the affected entry.
 void apply_model_cli_options(ServerConfig & config, int argc, char ** argv);
+// Whether each eager model loads on a temporary thread of the serial server.
+inline bool loads_on_temporary_thread(const ServerConfig & config) {
+    return config.eager_load_thread.value_or(config.backend == engine::core::BackendType::Cpu);
+}
 // Adds the config.default_session_options entries for model.family that the model's
 // own session_options do not set.
 void apply_default_session_options(const ServerConfig & config, ServerModelConfig & model);

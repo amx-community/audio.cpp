@@ -395,7 +395,7 @@ int main(int argc, char ** argv) {
         if (has_arg(argc, argv, "--eager-load-thread")) {
             config.eager_load_thread = true;
         }
-        if (config.eager_load_thread && (parallel_jobs || config.backend != engine::core::BackendType::Cpu)) {
+        if (config.eager_load_thread.value_or(false) && (parallel_jobs || config.backend != engine::core::BackendType::Cpu)) {
             throw std::runtime_error("eager_load_thread requires the CPU backend without --parallel-jobs");
         }
         if (config.frontend_listener.empty() && !config.frontend_options.empty()) {

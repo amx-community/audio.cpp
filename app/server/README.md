@@ -279,7 +279,7 @@ JSON
 | `device_name` | Optional ggml device name (e.g. `CUDA0`, `Vulkan1`) or unique case-insensitive description substring (e.g. `"Intel"`), resolved against the server's backend. Mutually exclusive with `device`. |
 | `load_options` | Options consumed while loading weights/assets. |
 | `session_options` | Options consumed when creating the reusable session. |
-| `default_request_options` | Defaults for the model's inference requests; request values with the same key override them. |
+| `default_request_options` | Defaults for the model's inference requests; request values with the same key override them. A `language` here is also overridden by the `language` field of a request (`lang_code` in a speech request), `auto` included. |
 
 Always set `family`, `task`, and `mode` explicitly rather than relying on inferred
 names or defaults. Several entries can use the same family with different GGUFs,
@@ -289,6 +289,12 @@ For instruction-conditioned models, per-model `"instruct": "..."` is a shortcut
 for `"default_request_options": {"instruct": "..."}`. Use one form or the other;
 setting the shortcut together with `instruct` or `instruction` in
 `default_request_options` is rejected as ambiguous.
+
+### Text normalizer of a language
+
+Fork only. The top-level `text_normalizers` names the normalizer that reads a language for all the models, in place of the
+built-in pack; the other languages keep their packs. See
+[text normalization](../../docs/framework/text_normalization.md#choosing-the-normalizer-of-a-language).
 
 ### Per-model devices
 
@@ -511,10 +517,10 @@ file. Starting the full UI without a config enables lazy loading automatically.
 | Config key | Default | What it controls | Startup override |
 |---|---:|---|---|
 | `lazy_load` | `false` | Defer model loading/session creation until the first request. Per-model `lazy` overrides it. | Set in config. |
-| `eager_load_thread` | `false` | Load each eager model on a temporary thread so libgomp can release its workers after loading. CPU only, without `--parallel-jobs`. Models still load sequentially. Lazy loads are unchanged. | `--eager-load-thread` |
+| `eager_load_thread` | `true` on the CPU backend without `--parallel-jobs` (fork), else `false` | Load each eager model on a temporary thread so libgomp can release its workers after loading. CPU only, without `--parallel-jobs`. Models still load sequentially. Lazy loads are unchanged. | `--eager-load-thread` |
 | `max_loaded_models` | `0` | Maximum resident models; `0` disables the limit, `1` keeps one model resident. | `--max-loaded-models <n>` |
 | `idle_unload_ms` | `0` | Unload resident models after the server has had no model load/run activity for this long; `0` disables it. | `--idle-unload-ms <ms>` |
-| `min_free_memory_mb` | `0` | Free-memory headroom in MiB required after an estimated model load; `0` disables the guard. | `--min-free-memory-mb <mb>` |
+| `min_free_memory_mb` | `0` | Free-memory headroom in MiB required after an estimated model load; `0` disables the guard. The estimate leaves out the files of `text_normalizers`. | `--min-free-memory-mb <mb>` |
 | `resample_kernel_cache_mb` | `32` | MiB of resampling kernels kept for reuse across requests, evicting the least recently used first; `0` disables the cache. A kernel larger than the limit, such as the 84.5 MiB one for 44056 Hz to 16 kHz, is rebuilt on every request; raise the limit for such inputs. | `--resample-kernel-cache-mb <mb>` |
 
 **CPU pinning on Linux.** For eager LoRA loading or weight conversion, start
@@ -537,8 +543,8 @@ taskset -c 0-11 ./audiocpp_server --config server.json --backend cpu --threads 1
 
 Use the IDs from your machine. If siblings are adjacent, the list might be
 `0,2,4,6,8,10,12,14,16,18,20,22`. Workers can move within the selected set.
-For the best configuration on your host, compare warmed requests with and
-without `--eager-load-thread` and against your usual unrestricted setup.
+For the best configuration on your host, compare warmed requests with
+`"eager_load_thread": true` and `false` and against your usual unrestricted setup.
 
 > [!WARNING]
 > Lazy loading does not unload a model after each request. Used models stay

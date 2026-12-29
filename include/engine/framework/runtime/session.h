@@ -6,8 +6,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <initializer_list>
+#include <map>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -59,9 +61,18 @@ struct TaskSpec {
     RunMode mode = RunMode::Offline;
 };
 
+// The text normalizer that reads one language, see framework/text/text_normalizer.h.
+struct TextNormalizerChoice {
+    std::string name;
+    std::filesystem::path path;      // model file
+    std::filesystem::path data_path; // optional data directory
+};
+
 struct SessionOptions {
     engine::core::BackendConfig backend = {};
     std::unordered_map<std::string, std::string> options;
+    // By language, for every family that normalizes text by language; the others ignore it.
+    std::map<std::string, TextNormalizerChoice> text_normalizers;
 };
 
 struct AudioBuffer {

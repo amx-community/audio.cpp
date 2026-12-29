@@ -99,6 +99,19 @@ int main() {
             expect(speech(body).text_input->language.empty(),
                    "default language behavior changed for " + body);
         }
+
+        // A configured default language is only a default.
+        const auto with_default = [](const std::string & body) {
+            return minitts::server::apply_default_request_options({{"language", "ru"}}, speech(body)).options.at("language");
+        };
+        expect(with_default(R"({"input":"x"})") == "ru", "the default language must apply");
+        expect(with_default(R"({"input":"x","language":""})") == "ru", "an empty language is not a choice");
+        expect(with_default(R"({"input":"x","language":"en"})") == "en", "language must win over the default");
+        expect(with_default(R"({"input":"x","lang_code":"en"})") == "en", "lang_code must win over the default");
+        expect(with_default(R"({"input":"x","language":"en","options":{"language":"de"}})") == "de",
+               "options.language must stay the strongest");
+        expect(speech(R"({"input":"x","language":"en"})").options.count("language") == 0,
+               "without a default the options must stay as sent");
     } catch (const std::exception & error) {
         std::cerr << "server_request_errors_test failed: " << error.what() << "\n";
         return 1;

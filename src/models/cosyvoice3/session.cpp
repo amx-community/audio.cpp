@@ -186,19 +186,15 @@ CosyVoice3Session::CosyVoice3Session(
       contract_(require_contract(std::move(contract))),
       text_normalizer_(cosyvoice3_control_tokens()) {
     // Released GGUFs predate these request options.
-    if (!contract_->request_option_keys.count("speed") || !contract_->request_option_keys.count("text_normalization")) {
-        auto extended = std::make_shared<model_spec::ModelContract>(*contract_);
-        extended->request_option_keys.insert({"speed", "text_normalization"});
-        contract_ = std::move(extended);
-    }
+    auto extended = std::make_shared<model_spec::ModelContract>(*contract_);
+    extended->request_option_keys.insert({"speed", "text_normalization", "language"});
+    contract_ = std::move(extended);
     auto validation_options = options;
     // This previously advertised option never selected convolution storage.
     validation_options.options.erase("cosyvoice3.conv_weight_type");
     validation_options.options.erase("cosyvoice3.lora");
     validation_options.options.erase("cosyvoice3.lora_scale");
-    validation_options.options.erase("cosyvoice3.text_normalizer");
-    validation_options.options.erase("cosyvoice3.text_normalizer_path");
-    validation_options.options.erase("cosyvoice3.text_normalizer_data_path");
+    validation_options.options.erase("cosyvoice3.text_normalizers");
     // Older embedded contracts omit exec_plan and conv1d_direct; both are validated when parsed below.
     if (contract_->session_option_keys.find("cosyvoice3.exec_plan") == contract_->session_option_keys.end()) {
         validation_options.options.erase("cosyvoice3.exec_plan");
@@ -269,7 +265,7 @@ CosyVoice3Session::CosyVoice3Session(
             storage_type);
     }
     if (task_.task != runtime::VoiceTaskKind::VoiceConversion) {
-        text_normalizer_.use(engine::text::text_normalizer_from_options(options, kFamily));
+        text_normalizer_.use(engine::text::make_text_normalizers(options, kFamily));
     }
     // The Rockchip NPU sidecar for the flow estimator: one compiled engine per sequence length,
     // loaded up front because an engine takes seconds to init and the ODE loop needs it per step.
@@ -354,7 +350,9 @@ runtime::TaskResult CosyVoice3Session::run(const runtime::TaskRequest & request)
         const auto start = std::chrono::steady_clock::now();
         auto & text = spoken_request.text_input->text;
         const auto begin = cosyvoice3_spoken_text_begin(text);
-        text = text.substr(0, begin) + text_normalizer_.normalize(text.substr(begin), request.text_input->language);
+        const auto language = runtime::find_option(request.options, {"language"}).value_or(request.text_input->language);
+        text = text.substr(0, begin) + text_normalizer_.normalize(
+            text.substr(begin), language, engine::text::LanguageNormalizer::asked(request.options));
         engine::debug::timing_log_scalar("cosyvoice3.text_normalization_ms", engine::debug::elapsed_ms(start));
         engine::debug::trace_log_scalar("cosyvoice3.text_normalization.text", text);
     }

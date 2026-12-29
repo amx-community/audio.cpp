@@ -1,4 +1,5 @@
 #include "engine/community_models/gigaedge_tts/russian_text.h"
+#include "engine/framework/text/codepoints.h"
 
 #include <iostream>
 #include <string>
@@ -31,21 +32,27 @@ std::string spans(const std::string & text) {
 
 }  // namespace
 
-// Answers like the real stage: a capital letter at the start, a full stop at the end, a mark in every "замок".
+// Answers like the real stage: nothing in front of the first word, a capital letter at the start, a full stop at the
+// end, a mark in every "замок", "5" in words.
 struct FakeStage {
     std::string operator()(const std::string & text) const {
-        std::string out = text;
-        for (size_t at = 0; (at = out.find("замок", at)) != std::string::npos; at += 1) {
-            out.insert(at + 4, "\xCC\x81");
+        using namespace engine::text;
+        auto in = utf8_to_utf32(text);
+        const std::u32string marks = U" .,;:!?…)»—";
+        in.erase(0, in.find_first_not_of(marks));
+        const bool question = in.back() == U'?';
+        in.erase(in.find_last_not_of(marks) + 1);
+        std::u32string out;
+        for (const char32_t c : in) {
+            out += c == U'5' ? std::u32string(U"пять") : std::u32string(1, c);
         }
-        const std::string small = "к";
-        if (out.compare(0, small.size(), small) == 0) {
-            out.replace(0, small.size(), "К");
+        for (size_t at = 0; (at = out.find(U"замок", at)) != std::u32string::npos; at += 1) {
+            out.insert(at + 2, 1, char32_t{0x0301});
         }
-        while (!out.empty() && (out.back() == ',' || out.back() == '.' || out.back() == '?')) {
-            out.pop_back();
+        if (out.front() >= 0x0430 && out.front() <= 0x044F) {
+            out.front() -= 0x20;
         }
-        return out + (text.back() == '?' ? "?" : ".");
+        return utf32_to_utf8(out) + (question ? "?" : ".");
     }
 };
 
@@ -102,6 +109,14 @@ int main() {
     expect_equal(prepared("[breath]замок, [breath] Кто там?"), "[breath]за" + acute + "мок, [breath] Кто там?", "tokens at the start");
     expect_equal(prepared("Он сказал <strong>замок</strong>, громко"), "Он сказал <strong>за" + acute + "мок</strong>, громко.",
                  "a pair of tokens");
+    expect_equal(prepared("Да <strong>важно</strong>, а это нет."), "Да <strong>важно</strong>, а это нет.", "a comma after a token");
+    expect_equal(prepared("Он ушёл</strong>. Она осталась"), "Он ушёл</strong>. Она осталась.", "a sentence end after a token");
+    expect_equal(prepared("Да [breath]... нет"), "Да [breath]... нет.", "dots after a token");
+    expect_equal(prepared("Да [breath] — нет"), "Да [breath] — нет.", "a dash after a token");
+    expect_equal(prepared("Уже [breath] 5 рублей"), "Уже [breath] пять рублей.", "a number inside a sentence");
+    expect_equal(prepared("Да. [breath] 5 рублей"), "Да. [breath] Пять рублей.", "a number at the start of a sentence");
+    expect_equal(prepared("[breath] 5 рублей"), "[breath] Пять рублей.", "a number at the start of the text");
+    expect_equal(prepared("Да [breath] -5 рублей"), "Да [breath] -пять рублей.", "a minus is not punctuation");
     expect_equal(prepared("[breath]"), "[breath]", "a token alone");
     expect_equal(prepared("Привет"), "Привет.", "no tokens");
 

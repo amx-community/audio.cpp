@@ -552,7 +552,7 @@ private:
         if (!stream_vad_ || stream_vad_endpoint_ms_ != stream_endpoint_ms_) {
             stream_vad_ = nullptr;
             stream_vad_session_.reset();
-            runtime::SessionOptions vad_options{options().backend, {}};
+            runtime::SessionOptions vad_options{options().backend, {}, {}};
             vad_options.options["min_silence_duration_ms"] = std::to_string(stream_endpoint_ms_);
             stream_vad_session_ = stream_vad_model_->create_task_session(
                 {runtime::VoiceTaskKind::Vad, runtime::RunMode::Streaming}, vad_options);
@@ -901,7 +901,7 @@ private:
                                          path.string() + ": set gigaam_asr.vad_model_path");
             }
             auto model = runtime::make_default_registry().load(path);
-            runtime::SessionOptions vad_options{options().backend, {}};
+            runtime::SessionOptions vad_options{options().backend, {}, {}};
             if (assets_->zapformer && model->metadata().family == "silero_vad") {
                 // transcribe_longform's speech detection: hysteresis 0.5 / 0.35, speech and pauses from 0.1 s.
                 vad_options.options = {{"threshold", "0.5"}, {"neg_threshold", "0.35"},

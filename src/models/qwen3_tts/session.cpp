@@ -521,9 +521,7 @@ Qwen3TTSSession::Qwen3TTSSession(
             key != "qwen3_tts.weight_type" &&
             key != "qwen3_tts.lora" &&
             key != "qwen3_tts.lora_scale" &&
-            key != "qwen3_tts.text_normalizer" &&
-            key != "qwen3_tts.text_normalizer_path" &&
-            key != "qwen3_tts.text_normalizer_data_path" &&
+            key != "qwen3_tts.text_normalizers" &&
             key != "qwen3_tts.conv_weight_type" &&
             key != "qwen3_tts.conv1d_direct" &&
             key != "qwen3_tts.talker_weight_type" &&
@@ -571,7 +569,7 @@ Qwen3TTSSession::Qwen3TTSSession(
             options.options.count("qwen3_tts.text_chunk_size") == 0
         ? kDefaultBatchedTextChunkSize
         : text_chunk_size_;
-    text_normalizer_.use(engine::text::text_normalizer_from_options(options, "qwen3_tts"));
+    text_normalizer_.use(engine::text::make_text_normalizers(options, "qwen3_tts"));
     const auto tokenizer_config = assets_->resources.parse_json("speech_tokenizer_config");
     const auto decoder_config = codecs::parse_qwen3_audio_tokenizer_decoder_config(tokenizer_config);
     speech_decoder_code_groups_ = decoder_config.num_quantizers;
@@ -846,7 +844,8 @@ runtime::TaskRequest Qwen3TTSSession::with_normalized_text(const runtime::TaskRe
     }
     const auto language = runtime::find_option(request.options, {"language"}).value_or(request.text_input->language);
     const auto start = Clock::now();
-    out.text_input->text = text_normalizer_.normalize(request.text_input->text, language);
+    out.text_input->text = text_normalizer_.normalize(
+        request.text_input->text, language, engine::text::LanguageNormalizer::asked(request.options));
     out.options["text_normalization"] = "false";
     debug::timing_log_scalar("qwen3_tts.text_normalization_ms", engine::debug::elapsed_ms(start));
     debug::trace_log_scalar("qwen3_tts.text_normalization.text", out.text_input->text);
