@@ -20,8 +20,10 @@ struct FrontendOptions {
     // The directory with the CC BY-SA dictionaries of the original model part (yo.dict, morph.dict); empty: none.
     std::filesystem::path text_data_path;
     bool homograph_models = true; // false: the rules and the prevailing readings only
+    bool homograph_surer_model = false; // of two models that disagree, the one with the higher probability
     float speed = 1.0F;           // a slower speech gets shorter sentences, as in the reference backend
     int sentence_pause_ms = 500;
+    int max_sentence_chars = 0; // where longer sentences are cut; 0: what the acoustic model can speak at this speed
     // The ggml text models (stress, homographs) by package file name; empty or nullptr: that model is off.
     std::function<sdk::InterpreterPtr(const std::string &)> make_model;
     std::vector<std::string> models; // the package file names the factory serves

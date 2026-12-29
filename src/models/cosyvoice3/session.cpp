@@ -196,6 +196,9 @@ CosyVoice3Session::CosyVoice3Session(
     validation_options.options.erase("cosyvoice3.conv_weight_type");
     validation_options.options.erase("cosyvoice3.lora");
     validation_options.options.erase("cosyvoice3.lora_scale");
+    validation_options.options.erase("cosyvoice3.text_normalizer");
+    validation_options.options.erase("cosyvoice3.text_normalizer_path");
+    validation_options.options.erase("cosyvoice3.text_normalizer_data_path");
     // Older embedded contracts omit exec_plan and conv1d_direct; both are validated when parsed below.
     if (contract_->session_option_keys.find("cosyvoice3.exec_plan") == contract_->session_option_keys.end()) {
         validation_options.options.erase("cosyvoice3.exec_plan");
@@ -264,6 +267,9 @@ CosyVoice3Session::CosyVoice3Session(
             graph_arena_bytes,
             weight_context_bytes,
             storage_type);
+    }
+    if (task_.task != runtime::VoiceTaskKind::VoiceConversion) {
+        text_normalizer_.use(engine::text::text_normalizer_from_options(options, kFamily));
     }
     // The Rockchip NPU sidecar for the flow estimator: one compiled engine per sequence length,
     // loaded up front because an engine takes seconds to init and the ODE loop needs it per step.
@@ -344,8 +350,7 @@ runtime::TaskResult CosyVoice3Session::run(const runtime::TaskRequest & request)
 
     runtime::AudioBuffer merged_audio;
     auto spoken_request = request;
-    if (const auto enabled = runtime::find_option(request.options, {"text_normalization"});
-        enabled && runtime::parse_bool_option(*enabled, "text_normalization")) {
+    if (text_normalizer_.enabled(request.options)) {
         const auto start = std::chrono::steady_clock::now();
         auto & text = spoken_request.text_input->text;
         const auto begin = cosyvoice3_spoken_text_begin(text);

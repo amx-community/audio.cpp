@@ -3,6 +3,7 @@
 #include "engine/community_models/gigaedge_tts/acoustic.h"
 #include "engine/community_models/gigaedge_tts/assets.h"
 #include "engine/community_models/gigaedge_tts/frontend.h"
+#include "engine/community_models/gigaedge_tts/russian_normalizer.h"
 #include "engine/community_models/gigaedge_tts/sdk/acoustic/prosody.h"
 #include "engine/community_models/gigaedge_tts/sdk/acoustic/voice_config.h"
 #include "engine/community_models/gigaedge_tts/sdk/utf8.h"
@@ -299,6 +300,7 @@ private:
 }  // namespace
 
 std::shared_ptr<runtime::IVoiceModelLoader> make_gigaedge_tts_loader() {
+    register_russian_normalizer();
     runtime::SpecBackedVoiceModelConfig<GigaEdgeTtsAssets> config;
     config.family = kFamily;
     config.load_assets = load_gigaedge_tts_assets;

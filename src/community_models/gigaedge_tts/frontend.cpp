@@ -81,6 +81,7 @@ GigaEdgeFrontend::GigaEdgeFrontend(const GigaEdgeTtsAssets & assets, const Front
 
     vits::StressParams stress;
     stress.homographs = options.homograph_models ? vits::HomographMode::RULES_THEN_MODEL : vits::HomographMode::RULES;
+    stress.homograph_surer_model = options.homograph_surer_model;
     s.stresser.emplace(stress, kTextPath, s.reader, nullptr);
     vits::LatinWordReading read_word;
     s.english = vits::EnglishReader::Open(*s.reader, std::string(kTextPath) + "/english.dict", false);
@@ -99,6 +100,9 @@ GigaEdgeFrontend::GigaEdgeFrontend(const GigaEdgeTtsAssets & assets, const Front
     const auto pace = std::min(options.speed / std::max(s.voice.length_scale, 1.0F), 1.0F);
     sentences.max_sentence_chars = std::clamp(static_cast<int>(kMaxCharsAtSpeedOne * std::sqrt(pace)),
                                               vits::kMinSentenceChars, sentences.max_sentence_chars);
+    if (options.max_sentence_chars > 0) {
+        sentences.max_sentence_chars = options.max_sentence_chars;
+    }
     vits::CheckSentenceParams(sentences);
     s.normalizer.emplace(*s.reader, kTextPath, sentences, std::move(read_word), std::move(is_word),
                          std::move(word_info));

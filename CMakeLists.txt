@@ -633,6 +633,7 @@ add_library(engine_core OBJECT
     src/framework/text/text_normalization.cpp
     src/framework/text/preparation.cpp
     src/framework/text/language_normalizer.cpp
+    src/framework/text/text_normalizer.cpp
     src/framework/text/TN/frontend.cpp
     src/framework/text/TN/rules.cpp
     src/framework/text/TN/lexicon.cpp
@@ -1528,6 +1529,8 @@ audiocpp_add_model(gigaedge_tts
         src/community_models/gigaedge_tts/assets.cpp
         src/community_models/gigaedge_tts/acoustic.cpp
         src/community_models/gigaedge_tts/frontend.cpp
+        src/community_models/gigaedge_tts/russian_normalizer.cpp
+        src/community_models/gigaedge_tts/russian_text.cpp
         src/community_models/gigaedge_tts/text_models.cpp
         src/community_models/gigaedge_tts/session.cpp
         src/community_models/gigaedge_tts/sdk/shim.cpp

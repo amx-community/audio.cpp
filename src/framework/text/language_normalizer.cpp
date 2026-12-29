@@ -1,6 +1,7 @@
 #include "engine/framework/text/language_normalizer.h"
 
 #include "engine/framework/runtime/errors.h"
+#include "engine/framework/runtime/options.h"
 #include "engine/framework/text/TN/languages.h"
 #include "engine/framework/text/language.h"
 
@@ -49,7 +50,20 @@ tn::Rule markup_rule(std::vector<std::string> tokens) {
 
 LanguageNormalizer::LanguageNormalizer(std::vector<std::string> markup) : markup_(std::move(markup)) {}
 
+void LanguageNormalizer::use(std::unique_ptr<TextNormalizer> normalizer) {
+    normalizer_ = std::move(normalizer);
+}
+
+bool LanguageNormalizer::enabled(const std::unordered_map<std::string, std::string> & request_options) const {
+    const auto value = runtime::find_option(request_options, {"text_normalization"});
+    return value ? runtime::parse_bool_option(*value, "text_normalization") : normalizer_ != nullptr;
+}
+
 std::string LanguageNormalizer::normalize(const std::string & text, const std::string & language) {
+    if (normalizer_ != nullptr && normalizer_->accepts(language, text)) {
+        auto out = normalizer_->normalize(text, markup_);
+        return out.empty() ? text : out;
+    }
     const auto tag = pack_tag(language);
     if (tag.empty()) {
         return text;

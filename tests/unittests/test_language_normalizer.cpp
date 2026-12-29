@@ -4,9 +4,36 @@
 #include "test_assert.h"
 
 #include <iostream>
+#include <memory>
 #include <string>
+#include <vector>
 
 using engine::test::require_eq;
+
+namespace {
+
+// Takes the texts with an exclamation mark, whatever their language.
+class Shouting final : public engine::text::TextNormalizer {
+public:
+    bool accepts(const std::string &, const std::string & text) const override {
+        return text.find('!') != std::string::npos;
+    }
+    std::string normalize(const std::string & text, const std::vector<std::string> & markup) override {
+        return text == "!" ? std::string() : text + "/" + std::to_string(markup.size());
+    }
+};
+
+template <typename Call>
+std::string error_of(Call && call) {
+    try {
+        call();
+    } catch (const std::exception & error) {
+        return error.what();
+    }
+    return {};
+}
+
+}  // namespace
 
 int main() {
     try {
@@ -36,6 +63,30 @@ int main() {
             refused = true;
         }
         require_eq(refused, true, "broken UTF-8 is an error of the request");
+
+        namespace text = engine::text;
+        text::LanguageNormalizer packs;
+        require_eq(packs.enabled({}), false, "packs are opt-in");
+        require_eq(packs.enabled({{"text_normalization", "true"}}), true, "packs asked for");
+        engine::runtime::SessionOptions options;
+        require_eq(text::text_normalizer_from_options(options, "fam") == nullptr, true, "no normalizer named");
+        options.options["fam.text_normalizer_path"] = "x.gguf";
+        require_eq(error_of([&] { text::text_normalizer_from_options(options, "fam"); }).empty(), false, "a path without a name");
+        options.options["fam.text_normalizer"] = "shouting";
+        require_eq(error_of([&] { text::text_normalizer_from_options(options, "fam"); }).find("no text normalizer 'shouting'") !=
+                       std::string::npos, true, "an unknown name is an error");
+        std::string path;
+        text::register_text_normalizer("shouting", [&path](const text::TextNormalizerConfig & config) {
+            path = config.model_path.u8string();
+            return std::unique_ptr<text::TextNormalizer>(new Shouting());
+        });
+        model.use(text::text_normalizer_from_options(options, "fam"));
+        require_eq(path, std::string("x.gguf"), "the path reaches the factory");
+        require_eq(model.enabled({}), true, "on by default with a normalizer");
+        require_eq(model.enabled({{"text_normalization", "false"}}), false, "a request turns it off");
+        require_eq(model.normalize("2 cats!", "en"), std::string("2 cats!/5"), "the normalizer comes first and gets the tokens");
+        require_eq(model.normalize("2 cats", "en"), std::string("two cats"), "the pack reads what it does not take");
+        require_eq(model.normalize("!", "en"), std::string("!"), "an empty answer keeps the text");
         std::cout << "language_normalizer_test passed\n";
         return 0;
     } catch (const std::exception & e) {

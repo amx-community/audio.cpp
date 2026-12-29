@@ -160,6 +160,24 @@
         "default": 1.0
       },
       {
+        "name": "text_normalizer",
+        "type": "string",
+        "description": "(fork) A normalizer used in place of the built-in language pack for the texts it accepts: gigaedge_tts (Russian: agreement of numbers with the sentence, stress marks). With it text_normalization is on by default. Default: not set.",
+        "required": false
+      },
+      {
+        "name": "text_normalizer_path",
+        "type": "path",
+        "description": "(fork) Model file of text_normalizer; for gigaedge_tts a GigaEdge TTS GGUF.",
+        "required": false
+      },
+      {
+        "name": "text_normalizer_data_path",
+        "type": "path",
+        "description": "(fork) Optional data directory of text_normalizer; for gigaedge_tts yo.dict and morph.dict. Default: not set.",
+        "required": false
+      },
+      {
         "name": "weight_type",
         "type": "enum",
         "description": "CosyVoice3 matmul weight storage type; default native.",

@@ -73,6 +73,9 @@ struct StressParams {
   // above homograph_confidence leaves such words to the model. 0..1
   double homograph_strong_confidence = 0.9;
   double homograph_mild_confidence = 0.9;
+  // true: when the two models give different readings, the one with the higher probability is taken, not the model of a
+  // marked word.
+  bool homograph_surer_model = false;
   std::string environment;          // a shared ONNX environment for the models; empty: own sessions of one thread
   bool verify_dictionaries = false; // check the checksums of the dictionaries at load: reads the files whole
   bool mmap_models = false;         // the models are in the ORT format and work from the mapped files (text_model.h)
@@ -183,6 +186,7 @@ private:
   std::unique_ptr<HomographClassifier> homograph_classifier_;
   HomographMode homograph_mode_ = HomographMode::RULES;
   double homograph_confidence_ = 0.0;
+  bool homograph_surer_model_ = false;
   struct Prior {
     std::string reading; // the prevailing one
     double confidence;   // of the model for the other reading; 0: any

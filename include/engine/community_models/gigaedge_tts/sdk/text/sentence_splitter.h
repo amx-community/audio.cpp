@@ -8,7 +8,7 @@
 namespace engine::models::gigaedge_tts::sdk::vits {
 
 inline constexpr int kMinSentenceChars = 20;
-inline constexpr int kMaxSentenceChars = 400;
+inline constexpr int kMaxSentenceChars = 2000;
 inline constexpr int kMaxPauseMs = 10000;
 
 struct SentenceParams {

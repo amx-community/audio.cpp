@@ -292,6 +292,7 @@ Stresser::Stresser(
     }
     homograph_mode_ = params.homographs;
     homograph_confidence_ = params.homograph_confidence;
+    homograph_surer_model_ = params.homograph_surer_model;
   }
 }
 
@@ -659,6 +660,7 @@ void Stresser::ReadHomographs(std::vector<StressItem>& items, const std::vector<
       }
     }
     std::string_view small;
+    double small_probability = 0.0;
     if (!readings.empty()) {
       if (sentence.empty()) {
         for (const auto& item : items) {
@@ -672,6 +674,7 @@ void Stresser::ReadHomographs(std::vector<StressItem>& items, const std::vector<
       });
       const auto choice = homograph_model_->Choose(sentence, static_cast<size_t>(index), readings);
       small = choice.probability >= homograph_confidence_ ? std::string_view(readings[choice.reading]) : small;
+      small_probability = choice.probability;
     }
     std::string_view chosen = big != nullptr ? big->reading : small;
     std::string log_line;
@@ -694,6 +697,12 @@ void Stresser::ReadHomographs(std::vector<StressItem>& items, const std::vector<
     const bool is_other = big != nullptr && prior != priors_.end() && big->reading != prior->second.reading;
     if (is_other && big->probability < prior->second.confidence && FoldYo(big->reading) != small) {
       chosen = {};
+    }
+    if (
+      homograph_surer_model_ && big != nullptr && !small.empty() && FoldYo(big->reading) != small
+      && small_probability > big->probability
+    ) {
+      chosen = small;
     }
     if (!chosen.empty()) {
       set(part, chosen, StressSource::HOMOGRAPH_MODEL);
